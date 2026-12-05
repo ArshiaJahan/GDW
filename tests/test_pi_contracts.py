@@ -135,3 +135,13 @@ def test_loads_reply_escapes_stray_quotes_inside_strings():
     assert loads_reply('{"goal": "use the "STYLE" block", "x": ["a "b" c"]}') == \
         {"goal": 'use the "STYLE" block', "x": ['a "b" c']}
     assert loads_reply('{"ok": "already \\"escaped\\""}') == {"ok": 'already "escaped"'}
+
+
+def test_eval_json_schema_is_small_and_matches_the_model():
+    from gamedevworkstation.features.pi_contracts import eval_json_schema
+    sch = eval_json_schema()
+    assert sch["type"] == "object" and sch["additionalProperties"] is False
+    assert set(sch["properties"]) == {"decision", "cited_facts", "questions", "task_card", "routing", "assumptions"}
+    assert sch["properties"]["decision"]["enum"] == ["PROCEED", "ASK"]
+    assert json.dumps(sch) and len(json.dumps(sch)) < 8000
+    assert "title" not in sch and "description" not in json.dumps(sch["properties"]["decision"])

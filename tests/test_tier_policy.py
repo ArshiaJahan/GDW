@@ -30,20 +30,18 @@ def context(app):
 def test_system_prompt_names_tier_policy(app):
     session = context(app).session
     prompt = "\n".join(AgentRunner(app).system_segments(session))
-    assert ("Tier policy: when you spawn a subagent, follow the delegation-tiers skill; "
-            "where it differs from the delegation skill's "
-            "routing table, delegation-tiers wins. Opus (claude.deep) subagents need the user's approval.") in prompt
+    assert "Tier policy: Opus (claude.deep) subagents need the user's approval." in prompt
+    assert "delegation-tiers" not in prompt
 
 
-def test_delegation_tiers_skill_is_featured_and_indexed():
-    policy = skills.get_skill("delegation-tiers")
-    assert policy and policy["native"] and policy["featured"]
-    assert skills.FEATURED_SKILLS.index("delegation-tiers") == skills.FEATURED_SKILLS.index("cost-effective-claude-delegation") + 1
+def test_fan_out_claude_skill_is_featured_indexed_and_not_pinned():
+    skill = skills.get_skill("fan-out-claude")
+    assert skill and skill["native"] and skill["featured"]
     prompt = "\n".join(skills.system_skill_segments({"skill_mode": "progressive"}))
-    assert "- delegation-tiers:" in prompt
-    # A pinned policy is already disclosed in full rather than repeated in the index.
-    pinned = "\n".join(skills.system_skill_segments({"skill_mode": "progressive", "pinned_skills": ["delegation-tiers"]}))
-    assert '<skill name="delegation-tiers">' in pinned
+    assert "- fan-out-claude:" in prompt and '<skill name="fan-out-claude">' not in prompt
+    # A pinned skill is disclosed in full rather than repeated in the index.
+    pinned = "\n".join(skills.system_skill_segments({"skill_mode": "progressive", "pinned_skills": ["fan-out-claude"]}))
+    assert '<skill name="fan-out-claude">' in pinned
 
 
 @pytest.mark.parametrize("tier,model_tier", [("claude.deep", None), ("claude.standard", "claude.deep"),

@@ -24,7 +24,7 @@ NAME = "unity-practices"
 ROOT = Path(__file__).resolve().parents[1] / "skills" / NAME
 SCRIPTS = ROOT / "scripts"
 H = {"Authorization": "Bearer t"}
-PROGRESSIVE = {"skill_mode": "progressive", "pinned_skills": ["delegation"], "loaded_skills": []}
+PROGRESSIVE = {"skill_mode": "progressive", "pinned_skills": ["fan-out-claude"], "loaded_skills": []}
 TOPICS = ["coding", "enemies", "pooling", "textures", "performance", "readable-code", "tuning", "debug-tools"]
 
 # Token budget (Context card estimate, cx.est). The index line is paid on every call of every
@@ -94,7 +94,7 @@ def test_system_prompt_grows_only_by_the_index_line():
     stripped = text.replace(line + "\n", "")
     assert cx.est(text) - cx.est(stripped) <= INDEX_LINE_MAX
     # Pinned, it is in full (that's the user's choice).
-    pinned = sk.system_skill_segments({**PROGRESSIVE, "pinned_skills": ["delegation", NAME]})
+    pinned = sk.system_skill_segments({**PROGRESSIVE, "pinned_skills": ["fan-out-claude", NAME]})
     assert sk.skill_load_text(NAME) in "\n".join(pinned)
 
 
@@ -119,7 +119,7 @@ async def test_load_reference_then_unload(app):
     settings = app.store.get(sid)["settings"]
     assert NAME not in settings["loaded_skills"] and NAME not in settings.get("skills", [])
     assert (await app.tools.run(ctx, "unload_skill", {"name": NAME})).is_error  # not loaded any more
-    assert (await app.tools.run(ctx, "unload_skill", {"name": "delegation"})).is_error  # pinned
+    assert (await app.tools.run(ctx, "unload_skill", {"name": "fan-out-claude"})).is_error  # pinned
 
 
 def test_unload_is_offered_only_in_progressive_sessions(app):
@@ -131,9 +131,9 @@ def test_unload_is_offered_only_in_progressive_sessions(app):
 
 
 def test_unload_settings_update():
-    update, msg = unload({**PROGRESSIVE, "skills": ["delegation", NAME, "graphify"],
+    update, msg = unload({**PROGRESSIVE, "skills": ["fan-out-claude", NAME, "graphify"],
                           "loaded_skills": [NAME, "graphify"]}, NAME)
-    assert update == {"loaded_skills": ["graphify"], "skills": ["delegation", "graphify"]}
+    assert update == {"loaded_skills": ["graphify"], "skills": ["fan-out-claude", "graphify"]}
     assert "tokens" in msg
     assert unload({**PROGRESSIVE, "loaded_skills": []}, NAME)[0] == {}
 

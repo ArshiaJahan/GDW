@@ -93,6 +93,9 @@ WebGL/iOS use the folder itself) or a full player path. Default `-out` is `<root
 | exec | `execute_code` (group scripting_ext); HarnessCli methods log but never exit inside an interactive editor |
 
 ## Rules
+- Always run Unity through `scripts/unity.sh` (or the `unity` tool). Never call the Unity binary (`Unity.app/Contents/MacOS/Unity -batchmode ...`)
+  directly: it has no timeout and prints no RESULT line (one raw `-runTests` hung for 25 minutes). Always pass `--timeout`.
+  If a run prints nothing for 3 minutes, stop it and read `Logs/harness/last.log`.
 - Never combine `-quit` with `-runTests`. Never pass `-version` to Unity as an argument of your own (Unity prints its version and exits).
 - Always a timeout and a `-logFile`; never run two Unity processes on one project. For parallel jobs make an APFS clone
   (`cp -cR <root> <copy>`, includes `Library/`) and run there.

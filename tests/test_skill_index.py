@@ -17,7 +17,7 @@ from gamedevworkstation.providers.fake import FakeProvider, text_response
 from gamedevworkstation.server import create_app
 
 H = {"Authorization": "Bearer t"}
-P = {"skill_mode": "progressive", "pinned_skills": ["delegation"], "loaded_skills": []}
+P = {"skill_mode": "progressive", "pinned_skills": ["fan-out-claude"], "loaded_skills": []}
 ALWAYS_LISTED = {"unity-router", "game-designer", "gdd-to-backlog"}  # planning or starting a game needs no project yet
 HINT_MAX_CHARS = 200
 
@@ -90,7 +90,7 @@ def test_user_only_skills_are_not_offered_to_the_model():
 def test_hints_trigger_as_well_as_descriptions():
     """Word-overlap stand-in for the model's choice: the expected skill ranks in the top 3 from its
     hint for every request, and the hints rank first at least as often as the full descriptions."""
-    skills = [s for s in sk.list_skills() if s["model_invocable"] and s["name"] != "delegation"]
+    skills = [s for s in sk.list_skills() if s["model_invocable"]]
     hints = {s["name"]: s["index_hint"] or s["description"] for s in skills}
     descriptions = {s["name"]: s["description"] for s in skills}
     assert tc.hits(hints) == []

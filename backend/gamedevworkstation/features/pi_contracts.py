@@ -9,7 +9,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator, model_validator
 
 SCHEMA_VERSION = 1
-TEMPLATE_VERSION = "pi-eval-2"  # bump on any change to the evaluator system text
+TEMPLATE_VERSION = "pi-eval-3"  # bump on any change to the evaluator system text
 COLLECTOR_VERSION = "pi-facts-1"
 MAX_QUESTIONS = 3
 UNKNOWN = "unknown"
@@ -270,6 +270,21 @@ def loads_reply(text: str) -> Any:
             except json.JSONDecodeError:
                 pass
         raise first
+
+
+def _strip_schema(x: Any) -> Any:
+    if isinstance(x, dict):
+        return {k: _strip_schema(v) for k, v in x.items() if k not in ("title", "description", "examples")
+                or not isinstance(v, str | list)}
+    if isinstance(x, list):
+        return [_strip_schema(v) for v in x]
+    return x
+
+
+def eval_json_schema() -> dict[str, Any]:
+    """JSON Schema of EvalResult for a structured-output request (claude --json-schema): titles and
+    descriptions dropped to keep it small."""
+    return _strip_schema(EvalResult.model_json_schema())
 
 
 def parse_eval(text: str) -> EvalResult:

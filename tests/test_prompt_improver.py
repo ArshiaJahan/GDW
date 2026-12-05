@@ -891,3 +891,152 @@ async def test_outcome_carries_the_cards_routed_skills(app, folder):
     s2 = sess(app, folder)
     app.fake.script = [proceed()]
     assert (await app.pi.improve(s2, user_msg(app, s2["id"]))).skills == []
+
+
+# ------------------------------------------------------------------ don't-ask, structured output, menu
+
+
+@pytest.mark.parametrize("text", [
+    "tune the jump, don't ask me questions, make sensible choices",
+    "Do not ask me anything, just do it", "no questions please", "I'm away for the night, finish this",
+    "use your judgment on the colors", "decide for me", "stop asking and build it",
+    "make reasonable decisions", "Don’t ask me about details", "go ahead without asking"])
+def test_no_questions_detects_clear_instructions(text):
+    assert PI.no_questions(text)
+
+
+@pytest.mark.parametrize("text", [
+    "ask me before deleting anything", "add a settings menu", "Please ask me which scene to use",
+    "don't ask for permission, but ask me before deleting any scene", "what questions should I ask a designer?",
+    "the question mark key should open help", "make it feel good"])
+def test_no_questions_has_no_false_positives(text):
+    assert not PI.no_questions(text)
+
+
+NQ_TRUE = [
+    "Make sensible choices and tell me when you're done",
+    "don't ask, just do it, and tell me about the result",
+    "I'm away until you finish: don't ask me questions, make sensible choices and tell me what you did.",
+    "Don't ask me anything, warn me if something breaks",
+    "no questions for me, let me know when it's done",
+    "No questions. Show me the result after.",
+    "Fix the jump. No questions please.",
+    "never ask me about naming, use your own judgement",
+    "do not ask me, I'll be away for an hour",
+    "go ahead without asking me, then show me the diff",
+    "I'm AFK, make your own decisions",
+    "Use your best judgment and let me know what you chose",
+    "decide on your own and tell me if you hit a snag",
+    "don't ask. Fix the build.\n```\nask me before deleting\n```",
+    "Please stop asking and build it",
+    "Make reasonable calls; I won't be reachable, I'm not around until noon",
+]
+NQ_FALSE = [
+    "the quiz shows no questions when empty",
+    "Add a tutorial that never asks the player to confirm. Don't ask the player twice",
+    "no question about it, the jump is too floaty",
+    "it's your call",
+    "the NPC should never ask the user for a name; don't ask them twice",
+    "Add a dialog that says no questions asked",
+    "ask me before deleting files",
+    "check with me first, then make the change",
+    "confirm with me before touching the save format",
+    "ask me if you're unsure about the scene",
+    "Don't ask me anything, but ask me before deleting files",
+    "tell me when you're done",
+    "warn me if the build fails",
+    "```\nDon't ask me anything\n```\nadd a pause menu",
+    "`no questions` is the string to log\nadd a quiz screen",
+    "> don't ask me, make sensible choices\nwhat does this quote mean?",
+    "2026-12-01 12:00:01 ERROR do not ask me anything: stack overflow\nfix this crash",
+    "Traceback (most recent call last):\n  File \"a.py\", line 3\nValueError: never ask me again\nfix it",
+    "write a function that never ask the player twice",
+    "make it feel sensible",
+]
+
+
+@pytest.mark.parametrize("text", NQ_TRUE)
+def test_no_questions_table_true(text):
+    assert PI.no_questions(text)
+
+
+@pytest.mark.parametrize("text", NQ_FALSE)
+def test_no_questions_table_false(text):
+    assert not PI.no_questions(text)
+
+
+async def test_dont_ask_turns_an_ask_reply_into_assumptions(app, folder):
+    s = sess(app, folder)
+    m = user_msg(app, s["id"], "fix the jump. don't ask me questions, make sensible choices")
+    app.fake.script = [ask(2, topics=("target", "feel"))]
+    out = await app.pi.improve(s, m)
+    assert out.status == "proceeded" and out.questions_asked == 0 and len(app.fake.calls) == 1
+    assert not app.approvals.pending(s["id"]) if hasattr(app.approvals, "pending") else True
+    assert "not to ask" in app.fake.calls[0].messages[-1].text()
+    assert "Critical assumption (target)" in out.context_text or "Critical assumption (target)" in str(out)
+
+
+async def test_ask_still_asks_without_the_instruction(app, folder):
+    s = sess(app, folder)
+    m = user_msg(app, s["id"], "ask me before deleting things; make the jump better")
+    app.fake.script = [ask(1), synth()]
+    task = asyncio.create_task(app.pi.improve(s, m))
+    await answer_cards(app, s["id"], ["o2"])
+    out = await task
+    assert out.questions_asked == 1
+    assert "not to ask" not in app.fake.calls[0].messages[-1].text()
+
+
+async def test_helper_gets_the_json_schema_only_when_it_accepts_it(app, folder):
+    s = sess(app, folder, harness="claude_code")
+    got = []
+
+    async def structured(prompt, json_schema=None):
+        got.append(json_schema)
+        return proceed().message().text()
+
+    out = await app.pi.improve_cc(s, user_msg(app, s["id"]), structured)
+    assert out.status == "proceeded" and got and got[0]["type"] == "object" and "decision" in got[0]["properties"]
+
+    async def plain(prompt):
+        return proceed().message().text()
+
+    assert (await app.pi.improve_cc(s, user_msg(app, s["id"], "other"), plain)).status == "proceeded"
+
+
+def test_eval_system_forbids_prose_and_routes_by_specificity():
+    flat = " ".join(PI.EVAL_SYSTEM.split())
+    assert "No prose" in flat and "never ASK" in flat and "A narrow skill beats a broad one" in flat
+
+
+def test_skill_menu_has_triggers_and_lists_generalists_last(monkeypatch):
+    from gamedevworkstation import skills
+    idx = ("<skill-index>\n- architecture-patterns: Patterns for code structure.\n"
+           "- physics-doctor: Physics bugs: tunneling, jitter.\n- asset-pipeline: Art import.\n</skill-index>")
+    monkeypatch.setattr(skills, "skills_index", lambda settings: idx)
+    monkeypatch.setattr(skills, "skill_triggers", lambda: {
+        "physics-doctor": "bullets go through walls, hazards, collisions, crushers",
+        "asset-pipeline": "sprites, ComfyUI, environment art pass", "architecture-patterns": "Patterns for code structure."})
+    menu = PI._skill_menu({"settings": {}})
+    assert "- physics-doctor: bullets go through walls" in menu and "ComfyUI" in menu  # trigger phrases win
+    assert "- architecture-patterns: Patterns for code structure." in menu  # no triggers: the hint
+    assert menu.index("physics-doctor") < menu.index("architecture-patterns")
+    assert len(menu) <= PI.MENU_MAX
+
+
+def test_skill_menu_shrinks_lines_to_the_cap(monkeypatch):
+    from gamedevworkstation import skills
+    names = [f"skill-{i:02d}" for i in range(60)]
+    monkeypatch.setattr(skills, "skills_index", lambda s: "\n".join(f"- {n}: " + "hint " * 40 for n in names))
+    monkeypatch.setattr(skills, "skill_triggers", lambda: {n: "when " * 80 for n in names})
+    menu = PI._skill_menu({})
+    assert len(menu) <= PI.MENU_MAX and all(n in menu for n in names)
+
+
+def test_skill_trigger_text_reads_use_when_clause():
+    from gamedevworkstation.skills import skill_trigger_text, list_skills
+    assert skill_trigger_text({"description": "Fixes physics. Use when bullets pass walls or jitter."}) == "bullets pass walls or jitter."
+    assert skill_trigger_text({"description": "Plain text.", "index_hint": "Short hint"}) == "Short hint"
+    phys = next((s for s in list_skills() if s["name"] == "physics-doctor"), None)
+    if phys:
+        assert "tunnel" in skill_trigger_text(phys).lower() or "jitter" in skill_trigger_text(phys).lower()

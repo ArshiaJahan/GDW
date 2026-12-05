@@ -97,7 +97,7 @@ class SessionStore:
         tasks, campaigns, fleet); POST /api/sessions passes [sessions].default_harness."""
         settings = _claude_settings(settings)
         o = self.config.orchestrator
-        global_skills = self.db.kv_get("skills_global", ["delegation"])
+        global_skills = self._global_skills()
         if "skill_mode" not in settings:  # a caller choosing the mode brings its own skill settings
             settings = {**self.skill_disclosure_defaults(global_skills), **settings}
         if settings.get("skill_mode") == "progressive" and "unity_project" not in settings:
@@ -121,6 +121,11 @@ class SessionStore:
         s = self.get(row["id"])
         self.bus.publish("session.created", s, s["id"])
         return s
+
+    def _global_skills(self) -> list[str]:
+        from .skills import drop_removed_skills
+
+        return drop_removed_skills(self.db.kv_get("skills_global", []))
 
     def skill_disclosure_defaults(self, global_skills: list[str]) -> dict:
         """Skill-disclosure settings for a session created now ([skills] disclosure). Applied only

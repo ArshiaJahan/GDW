@@ -144,7 +144,7 @@ def test_skill_is_indexed_cheaply_and_routed():
     from gamedevworkstation import skills as sk
     from gamedevworkstation.agent.context import est
 
-    settings = {"skill_mode": "progressive", "pinned_skills": ["delegation"]}
+    settings = {"skill_mode": "progressive", "pinned_skills": ["fan-out-claude"]}
     line = next(x for x in sk.skills_index(settings).splitlines() if x.startswith("- unity-onboarding:"))
     assert est(line) <= 60
     assert est(sk.skill_load_text("unity-onboarding")) <= 1000

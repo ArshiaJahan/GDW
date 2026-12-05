@@ -11,6 +11,7 @@ import { useGalleryEntries } from "./GalleryView";
 import { Composer } from "./Composer";
 import { SafeMarkdown } from "./SafeMarkdown";
 import { NoKeyNotice, SetupChecklist } from "./SetupChecklist";
+import { ActivityBadge } from "./ActivityBadge";
 import { ClaudeCodeChip, ClaudeLoginNotice } from "./ClaudeCode";
 import { NewSession } from "./NewSession";
 import { PromptImprover, type TaskCardView } from "./PromptImprover";
@@ -66,6 +67,7 @@ export function Chat() {
   const approvals = useStore((s) => s.approvals);
   const sidePanelOpen = useStore((s) => s.sidePanelOpen);
   const agentStatus = useStore((s) => (sid ? s.agentStatus[sid] : null));
+  const activity = useStore((s) => (sid ? s.activity[sid] : undefined));
   // Background work this session started (subagents, Codex CLI, commands) keeps Stop available.
   const backgroundBusy = useStore((s) => Object.values(s.jobs).some((j) => j.session_id === sid && STOPPABLE_JOBS.has(j.kind) && (j.status === "running" || j.status === "queued")));
   const paging = useStore((s) => (sid ? s.paging[sid] : undefined));
@@ -127,6 +129,7 @@ export function Chat() {
 
   if (!session) return <NewSession />; // no session open: the new-session screen
   const running = session.status === "running";
+  const waitingOnBackground = !running && activity?.state === "waiting_on_background";
   const visible = visibleMsgs;
   const firstLive = visible.findIndex((m) => !m.meta?.compacted);
 
@@ -138,8 +141,9 @@ export function Chat() {
         <span className="chip whitespace-nowrap shrink-0"><ProviderDot model={session.model} />{modelLabel(session.model)} <EffortMeter effort={session.effort} /> {session.effort}</span>
         <SessionTasks sessionId={session.id} />
         {session.harness === "claude_code" && <ClaudeCodeChip s={session} />}
+        <ActivityBadge sid={session.id} status={session.status} pendingApprovals={pending.length} />
         <div className="ml-auto flex items-center gap-1">
-          {(running || backgroundBusy) && <button className="btn" title={running ? "Stop the agent and everything it started" : "Stop this session's background subagents and commands"} onClick={() => post(`/sessions/${sid}/stop`)}><Square size={12} /> Stop</button>}
+          {(running || backgroundBusy || waitingOnBackground) && <button className="btn" title={running ? "Stop the agent and everything it started" : "Stop this session's background subagents, commands and waiting jobs"} onClick={() => post(`/sessions/${sid}/stop`)}><Square size={12} /> Stop</button>}
           <button className="btn btn-ghost px-1.5" title={sidePanelOpen ? "Hide side panel" : "Show side panel"} aria-label="Side panel" aria-pressed={sidePanelOpen} onClick={actions.toggleSidePanel}><PanelRight size={16} /></button>
         </div>
       </header>

@@ -94,7 +94,10 @@ async def test_gate_still_defers_normal_commands(auto_session, monkeypatch):
     approvals = AsyncMock(return_value={"status": "denied"})
     monkeypatch.setattr(app.approvals, "ask", approvals)
     gate = harnesses.make_gate(app, lambda: session, folder, {})
-    for cmd in ("pytest -q", "ls Assets", "git status", "cat README.md", "mv a.txt Assets/"):
+    (folder / "a.txt").write_text("a", encoding="utf-8")
+    for cmd in ("echo hi", "ls Assets", "git status", "cat README.md", "mv a.txt Assets/"):
+        assert await gate("Bash", {"command": cmd}, "b") is None, cmd  # auto_fast_path: allowed outright
+    for cmd in ("rm notes.txt", "curl -s https://example.com"):
         assert await gate("Bash", {"command": cmd}, "b") == harnesses.DEFER, cmd
     (folder / "Assets" / "Scripts").mkdir(parents=True)
     (folder / "Assets" / "Scripts" / "A.cs").write_text("class A {}", encoding="utf-8")

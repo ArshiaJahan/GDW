@@ -50,6 +50,8 @@ TOOL_DESCRIPTION = (
     "rerun with from_image = that image); sound (prompt, seconds; variants N for N takes); workflow (any ComfyUI "
     "workflow JSON, e.g. a video one: workflow = path, slots = {\"<node id>.<input>\": value}, exts to keep). "
     "out = where to write it in the session folder (default: the app's media folder). Every output becomes an item. "
+    "For generic ComfyUI work (other workflows, video, model search, job control) use the comfy MCP tools when "
+    "enabled; use comfyplug for batches, sprites, sound finishing and 3D. "
     "No brand, franchise, film or show names in prompts: describe the style. Look at each output before using it.")
 
 SCHEMA: dict[str, Any] = {

@@ -59,6 +59,12 @@ export type Limits = { global: LimitPause | null; sessions: Record<string, Limit
 /** A transient status line under the chat (e.g. "Rate limited, retrying in 8s"). */
 export type AgentStatus = { kind: string; text: string; retry_in_s?: number; until?: number; attempt?: number; max_attempts?: number };
 
+/** What a session is doing (backend ClaudeCode.activity): `running` stays true for working and waiting_for_user. */
+export type SessionActivity = {
+  state: "working" | "waiting_on_background" | "waiting_for_user" | "idle"; running: boolean;
+  tool: string | null; tool_running_for_s: number | null; background_tasks: number; pending_approvals: number; self_woken?: boolean;
+};
+
 export type Page = "chat" | "artifacts" | "elevenlabs" | "board" | "schedule" | "campaigns" | "skills" | "review" | "usage" | "settings";
 export type SessionTab = "chat" | "subagents" | "gallery" | "prefabs";
 export type Theme = "system" | "light" | "dark";
@@ -107,6 +113,7 @@ type State = {
   restarting: Restarting | null;
   limits: Limits;
   agentStatus: Record<string, AgentStatus | null>;
+  activity: Record<string, SessionActivity>;
   listeners: Set<(e: WsEvent) => void>;
 };
 
@@ -158,6 +165,7 @@ export const useStore = create<State>(() => ({
   restarting: null,
   limits: { global: null, sessions: {} },
   agentStatus: {},
+  activity: {},
   listeners: new Set(),
 }));
 
@@ -491,6 +499,9 @@ export function handleEvent(ev: WsEvent) {
     case "agent.stopped":
       set((x) => ({ streaming: { ...x.streaming, [sid]: null }, agentStatus: { ...x.agentStatus, [sid]: null } }));
       if (ev.type === "agent.idle" && viewing(sid)) actions.markRead(sid); // replied while open: not unread
+      break;
+    case "session.activity":
+      set((x) => ({ activity: { ...x.activity, [sid]: d as SessionActivity } }));
       break;
     case "agent.status":
       set((x) => ({ agentStatus: { ...x.agentStatus, [sid]: d.kind ? d : null } }));

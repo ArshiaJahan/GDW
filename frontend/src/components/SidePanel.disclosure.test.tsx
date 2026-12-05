@@ -37,7 +37,7 @@ beforeEach(() => {
     model: "claude-opus-5-5", effort: "medium", account: "default", mode: "ask", harness: "builtin", location: "local",
     group_id: null, sort_order: 0, archived: false, archived_at: null, deleted: false, deleted_at: null,
     activity_at: null, last_read_at: null, unread: false, last_error: null, forked_from: null,
-    settings: { skill_mode: "progressive", pinned_skills: ["delegation"], loaded_skills: [] },
+    settings: { skill_mode: "progressive", pinned_skills: ["fan-out-claude"], loaded_skills: [] },
   };
   get.mockImplementation(async (path: string) => {
     if (path === "/sessions/s1/context") return context(state.session?.settings.skill_mode === "progressive");
@@ -72,7 +72,7 @@ it("refreshes the live split after pin or load settings change", async () => {
   await act(async () => {});
   const contextCalls = () => get.mock.calls.filter(([path]) => path === "/sessions/s1/context").length;
   const initial = contextCalls();
-  state.session = { ...state.session!, settings: { ...state.session!.settings, pinned_skills: ["delegation", "grilling"] } };
+  state.session = { ...state.session!, settings: { ...state.session!.settings, pinned_skills: ["fan-out-claude", "grilling"] } };
   rerender(<SidePanel />);
   await act(async () => {});
   expect(contextCalls()).toBe(initial + 1);

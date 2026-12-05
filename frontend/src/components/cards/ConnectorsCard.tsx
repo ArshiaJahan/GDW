@@ -5,6 +5,9 @@ import { actions, type Session } from "../../lib/store";
 import { Popover } from "../Popover";
 import { Card } from "../SidePanel";
 
+/** Delegation skills replaced by fan-out-claude: old saved pins are ignored. */
+const REMOVED_SKILLS = ["delegation", "delegation-tiers", "cost-effective-claude-delegation", "high-performance-claude-delegation"];
+
 export function ConnectorsCard({ s }: { s: Session }) {
   const [servers, setServers] = useState<any[]>([]);
   const [skills, setSkills] = useState<any[]>([]);
@@ -28,7 +31,7 @@ export function ConnectorsCard({ s }: { s: Session }) {
   const conn = s.settings.connectors ?? {};
   const enabledSkills: string[] = s.settings.skills ?? [];
   const progressive = s.settings.skill_mode === "progressive";
-  const pinnedSkills: string[] = [...new Set<string>([...(s.settings.pinned_skills ?? []), "delegation"])];
+  const pinnedSkills: string[] = [...new Set<string>(s.settings.pinned_skills ?? [])].filter((n) => !REMOVED_SKILLS.includes(n));
   const loadedSkills: string[] = s.settings.loaded_skills ?? [];
   const setPinned = (name: string, on: boolean) => patch(`/sessions/${s.id}`, { settings: {
     pinned_skills: on ? [...pinnedSkills, name] : pinnedSkills.filter((x) => x !== name),
@@ -81,7 +84,7 @@ export function ConnectorsCard({ s }: { s: Session }) {
           {pinnedSkills.map((name) => (
             <div key={name} className="flex items-center gap-2 py-0.5" title={skillDesc[name]}>
               <span className="flex-1 min-w-0 truncate">{name}</span>
-              <button className="btn btn-ghost p-0.5 text-action" title={name === "delegation" ? "Delegation stays pinned" : `Unpin ${name}`} aria-label={`Unpin ${name}`} disabled={s.status === "running" || name === "delegation"} onClick={() => setPinned(name, false)}><PinOff size={13} /></button>
+              <button className="btn btn-ghost p-0.5 text-action" title={`Unpin ${name}`} aria-label={`Unpin ${name}`} disabled={s.status === "running"} onClick={() => setPinned(name, false)}><PinOff size={13} /></button>
             </div>
           ))}
           <AddPicker label="Pin skill…" empty={skills.length ? "Every skill is pinned." : "No skills installed."}

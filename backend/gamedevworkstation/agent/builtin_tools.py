@@ -136,7 +136,34 @@ def _search_tree(ctx: ToolContext, root: Path, rx: re.Pattern, glob: str) -> str
     return text + (f"\n…stopped after {SEARCH_BUDGET_S:g} s; narrow path or glob" if timed_out else "")
 
 
+def format_session_usage(rows: list[dict]) -> str:
+    """Compact plain-text table of `UsageTracker.session_summary` rows, with a total line."""
+    if not rows:
+        return "No usage recorded for this session yet."
+    keys = ("requests", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "cost_usd")
+    tot = {k: 0 for k in keys}
+    lines = ["model | billing | requests | input | output | cache_read | cache_write | cost_usd"]
+    for r in rows:
+        for k in keys:
+            tot[k] += r[k]
+        lines.append(f"{r['model']} | {r['billing']} | {r['requests']} | {r['input_tokens']} | {r['output_tokens']} | "
+                     f"{r['cache_read_tokens']} | {r['cache_write_tokens']} | {r['cost_usd']:.4f}")
+    lines.append(f"TOTAL | | {tot['requests']} | {tot['input_tokens']} | {tot['output_tokens']} | "
+                 f"{tot['cache_read_tokens']} | {tot['cache_write_tokens']} | {tot['cost_usd']:.4f}")
+    if any(r["billing"] == "subscription" for r in rows):
+        lines.append("Note: billing=subscription rows are estimates at API prices, not charges.")
+    return "\n".join(lines)
+
+
 def register_builtin(reg: ToolRegistry) -> None:
+    @reg.add("session_usage", "Token usage and cost of THIS session so far (never another session's): per model and in "
+             "total, input / output / cache read / cache write tokens, cost in USD and number of requests, plus the "
+             "billing type. Use it when asked how many tokens a task used or what it cost. Subscription (Claude "
+             "login) costs are estimates at API prices, not charges. Counts everything recorded since the session "
+             "started, including subagents; the current turn may not be recorded yet.", obj({}), read_only=True)
+    async def session_usage(ctx: ToolContext, a: dict) -> ToolOutput:
+        return ToolOutput(format_session_usage(ctx.app.usage.session_summary(ctx.session_id)))
+
     @reg.add("read_file", "Read a text file in the session folder. Use offset (1-based line) and limit (max 5000) for big files; "
              "binary files are refused and long lines are cut.",
              obj({"path": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}},

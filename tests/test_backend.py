@@ -51,7 +51,7 @@ def test_health_open_api_needs_token(client):
 
 def test_session_crud(client):
     s = client.post("/api/sessions", json={"title": "Alpha"}, headers=H).json()
-    assert s["model"] == "claude-opus-5-5" and s["settings"]["skills"] == ["delegation"]
+    assert s["model"] == "claude-opus-5-5" and s["settings"]["skills"] == []
     client.patch(f"/api/sessions/{s['id']}", json={"pinned": True, "title": "Beta", "model": "claude.fast"},
                  headers=H)
     got = client.get(f"/api/sessions/{s['id']}", headers=H).json()

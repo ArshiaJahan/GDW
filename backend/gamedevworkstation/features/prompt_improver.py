@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
@@ -19,7 +20,7 @@ from ..providers.base import ProviderError
 from ..usage import BudgetExceeded
 from . import pi_research
 from .pi_contracts import (COLLECTOR_VERSION, loads_reply, MAX_QUESTIONS, TEMPLATE_VERSION, Answer, EvalResult, ImproverOutcome,
-                           PiFormatError, Question, TaskCard, parse_eval)
+                           PiFormatError, Question, TaskCard, eval_json_schema, parse_eval)
 from .unity_bridge import is_unity_project
 
 if TYPE_CHECKING:
@@ -73,6 +74,8 @@ FORMAT_SPEC = """Reply with exactly one JSON object and nothing else:
    "assumptions": [str], "risks": [str], "blockers": [str]},
  "routing": {"skills": [<=3], "unity_route": "mcp|cli|none|unknown", "harness": "builtin|claude_code|unchanged", "reasons": [str]}}
 Ids match ^[a-z0-9][a-z0-9_-]{0,39}$. Unknown project facts stay unknown; never invent them.
+Output rules: the reply starts with { and ends with }. No prose, no markdown fence, nothing before or after the object.
+Inside strings escape every double quote as \\" (or use single quotes) and never put a raw newline in a string.
 Be brief: each string at most 25 words, at most 4 items per list, and the whole reply well under 600 words."""
 
 SYNTH_SPEC = """The user answered the clarifying questions. Update the task card with their answers: fold each answer into
@@ -91,7 +94,16 @@ DECISION_RULES = """How to decide:
 - ASK for an intermittent or unexplained bug with no repro steps, scene, seed or recording, unless the facts
   already show the cause.
 - If PROCEED would need an assumption about what the user wants (rather than about the codebase) to define done,
-  ASK about it instead of assuming it."""
+  ASK about it instead of assuming it.
+- If the request tells you not to ask (no questions, make sensible choices, use your judgment, "I'm away"), never
+  ASK: PROCEED, and list each choice you made, with the option you picked, in assumptions.
+
+How to route skills (routing.skills, at most 3, exact names from the menu, most specific first):
+- Match the request's subject to a skill's "when" text, not its generic nouns. A narrow skill beats a broad one;
+  generalist skills (architecture-patterns, headless-ops, unity-router) only when nothing narrower fits.
+- Hazards, traps, collisions, tunneling, jitter -> a physics/scenario skill; art, sprites, textures, ComfyUI,
+  environment look -> an asset skill; "feels off", juice, game feel -> a feel skill; controls -> a movement skill;
+  puzzles, saves, bug repro -> the skill named for it. Use [] when none clearly fits."""
 
 EVAL_SYSTEM = pi_research.EVAL_TEMPLATE + "\n\n" + DECISION_RULES + "\n\n" + FORMAT_SPEC
 
@@ -243,19 +255,85 @@ def render_card(card: TaskCard, *, markdown: bool = False) -> str:
     return head + wrap_untrusted(body[:max(room, 0)], "prompt improver task card")  # truncate BEFORE wrapping
 
 
+# Skills that cover many topics shallowly: listed last in the menu so a narrower skill is picked first.
+GENERALIST_SKILLS = ("architecture-patterns", "headless-ops", "unity-router", "unity-basics")
+MENU_MAX = 2700  # keeps a clear request's overhead under the eval budget (tests/test_pi_eval.py)
+
+
 def _skill_menu(session: dict) -> str:
-    """The skills this session can load, for routing.skills: "name: short hint" lines (names only when long)."""
+    """The skills this session can load, for routing.skills: "name: hint | when: trigger phrases" lines taken from each
+    skill's own metadata, specific skills first. Lines shrink evenly to fit MENU_MAX."""
     try:
-        from ..skills import skills_index
+        from ..skills import skill_triggers, skills_index
         lines = [ln[2:] for ln in skills_index(session.get("settings") or {}).splitlines()
                  if ln.startswith("- ") and not ln.startswith("- (")]
+        triggers = skill_triggers()
     except Exception:  # noqa: BLE001 - routing still works without the menu
         return ""
     if not lines:
         return ""
-    menu = [f"- {ln[:110]}" for ln in lines]
-    return ("Skills available for routing.skills (use these exact names, most specific first; [] if none fits):\n"
-            + "\n".join(menu))[:3500]
+    rows: list[tuple[str, str, str]] = []
+    for ln in lines:
+        name, _, hint = ln.partition(": ")
+        when = " ".join(triggers.get(name, "").split())
+        rows.append((name, " ".join(hint.split()), "" if when == " ".join(hint.split()) else when))
+    rows.sort(key=lambda r: r[0] in GENERALIST_SKILLS)  # stable: name order kept within each group
+    head = "Skills available for routing.skills (use these exact names, most specific first; [] if none fits):\n"
+    line = max(30, (MENU_MAX - len(head)) // len(rows) - 1)  # characters per line, newline excluded
+    menu = []
+    for name, hint, when in rows:
+        per = max(line - len(name) - 4, 8)  # "- name: " takes len(name) + 4
+        # The trigger phrases route best; the one-line hint is the fallback. Cut at a word, never mid-word.
+        text = when or hint
+        if len(text) > per:
+            text = text[:per].rsplit(" ", 1)[0].rstrip(",;:") or text[:per]
+        menu.append(f"- {name}: {text}".rstrip())
+    return (head + "\n".join(menu))[:MENU_MAX]
+
+
+# "Don't ask me" detection: the user told the ASSISTANT not to ask clarifying questions. Only instructions addressed to
+# the assistant count; game/feature text ("never asks the player to confirm", "shows no questions when empty") and
+# pasted material (code, quotes, logs) are ignored.
+_NOT_ASSISTANT = r"(?!\s+(?:the|a|an|your|his|her|their|its|players?|users?|npcs?|them|him|her|it|everyone|customers?)\b)"
+_NO_ASK = re.compile(r"""(?:\b(?:
+    (?:do\s*n['\u2019]?t|do\s+not|never|stop)\s+(?:(?:you\s+)?(?:ask|asking|bother)\b""" + _NOT_ASSISTANT + r"""|check(?:ing)?\s+with\s+me|need\s+to\s+ask)
+  | no\s+(?:more\s+|further\s+|clarifying\s+)?questions?\s+for\s+me
+  | (?:without|skip)\s+(?:any\s+)?(?:asking|questions|clarif\w+|checking\s+(?:in\s+)?with\s+me|confirm\w*\s+with\s+me)\b""" + _NOT_ASSISTANT + r"""
+  | no\s+need\s+to\s+(?:ask|check\s+with\s+me|confirm\s+with\s+me)
+  | make\s+(?:the\s+)?(?:sensible|reasonable|sane|good|best|smart|your\s+own)\s+(?:choices?|decisions?|calls?|assumptions?|guesses)
+  | (?:use|trust)\s+your\s+(?:own\s+|best\s+)?judg(?:e)?ment
+  | decide\s+(?:for\s+me|yourself|on\s+your\s+own)
+  | i(?:'|\u2019)?m\s+(?:away|afk|going\s+to\s+(?:bed|sleep)|not\s+(?:around|here|available)|out\s+for)
+  | i\s+am\s+(?:away|afk)
+  | (?:i(?:'|\u2019)?ll|i\s+will)\s+be\s+(?:away|gone|afk|offline)
+)
+  # a bare "No questions (please)" only as its own sentence
+  | (?:(?<=^)|(?<=[.!?;:\n]\s)|(?<=[.!?;:\n]))(?:please\s+)?no\s+(?:more\s+|further\s+|clarifying\s+)?questions\b(?=\s*(?:please\b|[.,!;]|$))
+)""", re.I | re.X)
+# Only an explicit request to be ASKED/consulted overrides ("ask me before deleting", "check with me first", "confirm with
+# me if unsure"). "tell me / warn me / let me know / show me" are reporting requests and never override.
+_ASK_ME = re.compile(r"\b(?:ask|check\s+with|confirm\s+with|consult)\s+me\b", re.I)
+
+_FENCE = re.compile(r"```.*?(?:```|\Z)|~~~.*?(?:~~~|\Z)", re.S)
+_INLINE = re.compile(r"`[^`\n]*`")
+_LOGLINE = re.compile(r"""^\s*(?:>.*|\d{4}-\d\d-\d\d[ T].*|\[?\d{1,2}:\d\d:\d\d.*|\[?(?:ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|FATAL)\b.*
+  |Traceback \(most recent.*|File ".*|at\s+\S+.*\(.*\).*|at\s+\S+\.\S+:\d+.*|\w*(?:Exception|Error)\b.*:.*|\s*\^+\s*|\$ .*)$""", re.I | re.X)
+
+
+def _instructions_only(text: str) -> str:
+    """The user's own prose: fenced/inline code, quoted lines and pasted log/stack-trace lines removed."""
+    t = _INLINE.sub(" ", _FENCE.sub("\n", text or ""))
+    return "\n".join(ln for ln in t.splitlines() if not _LOGLINE.match(ln))
+
+
+def no_questions(text: str) -> bool:
+    """True when the user clearly told the improver not to ask questions (and gave no conflicting "ask me before ...")."""
+    t = _instructions_only(text)
+    return bool(_NO_ASK.search(t)) and not _ASK_ME.search(_NO_ASK.sub(" ", t))
+
+
+NO_ASK_LINE = ("The user said not to ask questions: reply PROCEED, never ASK. Put each choice you would have asked "
+               "about, with the recommended option you picked, in assumptions.")
 
 
 def _title(card: TaskCard) -> str:
@@ -277,6 +355,15 @@ def _question_payload(q: Question, i: int, n: int, run_id: str, message_id: str)
     if q.allow_free_text:
         payload["note"] = {"label": "Or type an answer", "placeholder": "Optional"}
     return payload
+
+
+def _takes_schema(helper: Any) -> bool:
+    """Whether the helper accepts a `json_schema` keyword (structured output, e.g. claude --json-schema).
+    Helpers without it get the plain prompt; the repair call stays the fallback for malformed replies."""
+    try:
+        return "json_schema" in inspect.signature(helper).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def _json_object(text: str) -> dict:
@@ -431,7 +518,7 @@ class PromptImprover:
         # evaluation: one call
         self._progress(run, "evaluate")
         prompt = self._eval_prompt(session, message, user_text, facts_text, run.cfg, self._reserve(run, EVAL_SYSTEM))
-        reply = await self._call(run, EVAL_SYSTEM, prompt, "evaluate")
+        reply = await self._call(run, EVAL_SYSTEM, prompt, "evaluate", schema=True)
         try:
             ev = parse_eval(reply)
         except PiFormatError as e:
@@ -442,7 +529,7 @@ class PromptImprover:
             try:
                 fixed = await self._call(run, EVAL_SYSTEM, prompt + "\n\nYour previous reply was not valid JSON ("
                                          + str(e) + "). Reply again with only the corrected JSON object.\n"
-                                         "Previous reply:\n" + reply[:6000], "repair")
+                                         "Previous reply:\n" + reply[:6000], "repair", schema=True)
                 ev = parse_eval(fixed)
                 reply = fixed
             except (PiFormatError, _Stop) as e2:
@@ -453,7 +540,13 @@ class PromptImprover:
         answers: list[Answer] = []
         assumptions: list[str] = list(ev.assumptions)
         asked = 0
-        if ev.decision == "ASK":
+        if ev.decision == "ASK" and no_questions(user_text):
+            # The user said not to ask: take each question's recommended option as an assumption, ask nothing.
+            for q in ev.questions[:MAX_QUESTIONS]:
+                rec = next((o.label for o in q.options if o.id == q.recommended), "")
+                flag = "Critical assumption (" + q.topic + "): " if q.topic in CRITICAL_TOPICS else ""
+                assumptions.append(f"{flag}You asked me not to ask; for '{q.text[:120]}' I chose the recommended option ({rec})")
+        elif ev.decision == "ASK":
             limit = max(1, min(int(run.cfg.get("max_questions") or MAX_QUESTIONS), MAX_QUESTIONS))
             qs = ev.questions[:limit]
             for i, q in enumerate(qs, 1):
@@ -517,7 +610,8 @@ class PromptImprover:
             room = cap - len(head) - len(req) - 4 - len(wrap_untrusted("", "conversation")) - len("Recent conversation (data):\n")
             if room > 80:  # keep the request itself and the facts; the conversation gives way first
                 conv = "Recent conversation (data):\n" + wrap_untrusted(body[:room], "conversation")
-        return "\n\n".join(p for p in (head, conv, req) if p)
+        note = NO_ASK_LINE if no_questions(user_text) else ""
+        return "\n\n".join(p for p in (head, conv, req, note) if p)
 
     async def _ask(self, run: _Run, q: Question, i: int, n: int) -> tuple[Answer, str]:
         """One card. Explicit answers only: a card closed without an answer pauses the turn."""
@@ -561,7 +655,7 @@ class PromptImprover:
 
     # ------------------------------------------------------------ model calls
 
-    async def _call(self, run: _Run, system: str, user: str, stage: str) -> str:
+    async def _call(self, run: _Run, system: str, user: str, stage: str, schema: bool = False) -> str:
         """One dispatch. Checks run right before it, every time; failure -> _Stop."""
         app, cfg, sid = self.app, run.cfg, run.session["id"]
         if run.calls >= int(cfg.get("max_calls") or 2):
@@ -577,7 +671,8 @@ class PromptImprover:
                 app.usage.check(sid, run.run_id)
             if run.helper is not None:
                 run.calls += 1
-                text = await asyncio.wait_for(run.helper(system + "\n\n" + user), timeout)
+                extra = {"json_schema": eval_json_schema()} if schema and _takes_schema(run.helper) else {}
+                text = await asyncio.wait_for(run.helper(system + "\n\n" + user, **extra), timeout)
                 if not text:
                     raise _Stop("helper_unavailable", "the Claude Code helper returned nothing")
                 run.tokens += _est(system) + _est(user) + _est(text)

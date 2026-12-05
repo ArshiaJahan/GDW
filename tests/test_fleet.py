@@ -229,9 +229,7 @@ async def test_tools_offered_only_when_relevant(app, repo, tmp_path):
     s = app.store.create(folder=str(repo), mode="accept_edits")
     assert {"run_wave", "wave_status", "merge_wave", "close_wave"} <= names(s)
     assert "run_wave" not in names(app.store.create(folder=str(plain)))                      # not a git repo
-    # Delegation is always pinned in progressive sessions; only a legacy (full) session can have it off.
-    app.config.skills = {**app.config.skills, "disclosure": "full"}
-    assert "run_wave" not in names(app.store.create(folder=str(repo), skills=[]))            # delegation not on
+    assert "run_wave" in names(app.store.create(folder=str(repo), skills=[]))                # no skill needed
     app.config.fleet = {**app.config.fleet, "enabled": False}
     assert "run_wave" not in names(s) and "merge_wave" not in names(s)
 

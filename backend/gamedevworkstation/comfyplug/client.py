@@ -150,6 +150,32 @@ def run_workflow(template, slots, exts, timeout=900):
         raise
 
 
+def submit_workflow(template, slots):
+    """Queue a workflow on the server and return its prompt_id without waiting for it to run.
+
+    comfy-cli's `run` without --wait submits and exits. Raises ComfyError if the server or comfy-cli refuses.
+    """
+    host, port = host_port()
+    work = tempfile.mkdtemp(prefix="comfyplug_")
+    try:
+        wf = os.path.join(work, "wf.json")
+        shutil.copy(workflow_path(template), wf)
+        set_slots(wf, slots)
+        env = last_json(run_comfy(["--json", "run", "--workflow", wf, "--host", host, "--port", str(port)]))
+        pid = (env.get("data") or {}).get("prompt_id") or env.get("prompt_id")
+        if not pid:
+            raise ComfyError("no prompt_id: " + json.dumps(env)[:1000])
+        return pid
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def http_json(path, timeout=30):
+    """GET comfy_url()+path and parse the JSON reply. Network errors propagate (URLError/OSError)."""
+    with urllib.request.urlopen(comfy_url() + path, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+
 def download_http(pid, out_dir):
     """Fetch every output file of a finished prompt from comfy_url() (/history + /view) into out_dir."""
     base = comfy_url()

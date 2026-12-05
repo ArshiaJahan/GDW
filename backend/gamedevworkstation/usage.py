@@ -155,6 +155,14 @@ class UsageTracker:
         r = self.db.one(f"SELECT COALESCE(SUM(cost_usd),0) AS c FROM usage_records WHERE session_id=? AND {BILLED}", [sid])
         return r["c"]
 
+    def session_summary(self, sid: str) -> list[dict]:
+        """One session's recorded usage per (model, billing): tokens, cost and request count. Read-only."""
+        return self.db.all(
+            "SELECT model, billing, COUNT(*) AS requests, COALESCE(SUM(input_tokens),0) AS input_tokens, "
+            "COALESCE(SUM(output_tokens),0) AS output_tokens, COALESCE(SUM(cache_read_tokens),0) AS cache_read_tokens, "
+            "COALESCE(SUM(cache_write_tokens),0) AS cache_write_tokens, COALESCE(SUM(cost_usd),0) AS cost_usd "
+            "FROM usage_records WHERE session_id=? GROUP BY model, billing ORDER BY model, billing", [sid])
+
     def spent_run(self, run_id: str) -> float:
         r = self.db.one(f"SELECT COALESCE(SUM(cost_usd),0) AS c FROM usage_records WHERE run_id=? AND {BILLED}", [run_id])
         return r["c"]

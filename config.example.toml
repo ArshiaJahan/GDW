@@ -97,11 +97,23 @@ url = ""                            # "" = $COMFY_URL, else http://127.0.0.1:818
 cli_path = ""                       # comfy-cli; "" = $COMFY_CLI, PATH, ~/.local/bin
 timeout_s = 1800                    # longest wait for one `workflow` job
 
+# [comfy_mcp]
+# Optional: Comfy Org's official local MCP server (comfy-mcp) for generic ComfyUI work (any workflow, video,
+# model and node search, job control). Off by default. Install it yourself: pip install comfy-mcp (or have uvx).
+# It is AGPL-3.0-or-later, so GDW doesn't bundle it. Paid partner nodes, downloads and launching ComfyUI are
+# blocked by the tool policy. Use ComfyPlug for batches, sprites, sound finishing and 3D.
+# enabled = false
+# command = ""                        # "" = comfy-mcp on PATH, else `uvx comfy-mcp`
+# url = ""                            # "" = the ComfyPlug address above (COMFYUI_URL for comfy-mcp)
+# env = {}                            # extra environment for comfy-mcp, e.g. { COMFY_BIN = "/path/to/comfy" }
+
+
 [modes]
 default = "ask"                     # ask | accept_edits | plan | auto
 allowlist = []                      # e.g. ["run_command:git status", "run_command:ls*"]
 auto_classifier_tier = "claude.fast"  # Auto mode (built-in sessions): the model that allows, refuses or asks about each action (low effort, a fraction of a cent)
 auto_classifier_timeout_s = 20      # no verdict in this long (or an error) = you get the normal approval card
+auto_fast_path = true               # Auto mode: allow provably safe commands (strict read-only tools and git reads, simple in-project file writes, Unity compile/tests on the project; never python/scripts, git add/commit, chmod, deletes or network) without a card or a model call; false = always use the classifier
 
 [data_policy]
 # Which providers may receive files you mark sensitive.
@@ -252,6 +264,17 @@ eval = "ask"                        # ask | off: C# eval in the live Editor alwa
 harness_scripts = "ask"
 harness_git_exclude = true          # keep the installed harness scripts out of git (.git/info/exclude, local only)
 mcp_server = "unity"                # the MCP for Unity server the cli backend keeps off
+
+# [claude_code]
+# # "Claude Code (subscription)" sessions: your own `claude` CLI and login. Defaults shown.
+# pre_tool_hook = true              # every tool call also passes GameDevWorkstation's checks (PreToolUse hook)
+# tool_hints = true                 # mid-turn "load skill X" hints from what the agent is about to do (needs pre_tool_hook)
+# unity_steering = true             # raw `Unity -batchmode` Bash commands are redirected to headless-ops' unity.sh (needs pre_tool_hook)
+# max_processes = 4                 # live claude processes; the least recently used idle one is closed first
+# interrupt_wait_s = 5              # Stop: wait this long after the interrupt before SIGINT, then the same before a kill
+# tool_watchdog_s = 600               # a tool call with no progress this long gets one "may be hung" notice (0 = off); never auto-killed
+# turn_close_grace_s = 120          # close a turn whose final reply came but no result followed, after this long with no activity at all (0 = never)
+# implicit_wait_s = 600              # a message sent while Claude Code finishes work it started itself is queued until that run ends; after this long the run is interrupted (0 = wait without limit)
 
 # [prompt_improver]
 # # Asks up to max_questions quick questions when a game-dev request is unclear, then adds a task

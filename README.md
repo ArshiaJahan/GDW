@@ -185,7 +185,7 @@ The eight that matter most; the guide has [all the features](docs/GUIDE.md#all-f
 | [`gdd-to-backlog`](skills/gdd-to-backlog) | Turns a design doc into a linted `BACKLOG.md` with acceptance criteria |
 | [`project-memory`](skills/project-memory) | `PROJECT.md`: decisions, conventions, gotchas and the current milestone |
 | [`architecture-patterns`](skills/architecture-patterns) | Architecture templates for Unity code |
-| [`asset-pipeline`](skills/asset-pipeline) | Import settings and asset workflows |
+| [`asset-pipeline`](skills/asset-pipeline) | Import settings and asset workflows, plus a fringe check for keyed-out PNGs |
 | [`perf-pass`](skills/perf-pass) | Profiling plus a static anti-pattern audit |
 | [`game-feel-pass`](skills/game-feel-pass) | Juice and feedback tuning |
 | [`build-ship`](skills/build-ship) | Builds and release prep |
@@ -202,8 +202,8 @@ The eight that matter most; the guide has [all the features](docs/GUIDE.md#all-f
 | [`save-safety`](skills/save-safety/SKILL.md) | "Save Our Souls": versioned saves, migrations, safe writes and backup recovery, proved with round-trip, old-version and corruption tests |
 | [`physics-doctor`](skills/physics-doctor/SKILL.md) | "Phys Ed": tunneling, jitter, corner snagging and frame-rate-dependent physics, measured before and after each fix |
 
-General skills come with it too: `delegation` (on by default), `game-designer`, `graphify`, `grilling`,
-`claude-handoff` and two Claude delegation strategies.
+General skills come with it too: `fan-out-claude` (director mode), `game-designer`, `graphify`, `grilling`
+and `claude-handoff`.
 
 ### Prefabs
 
@@ -375,7 +375,10 @@ The CLI's env allowlist only passes shell and locale variables, `SSH_AUTH_SOCK`,
 revoked (and its config file removed) when the process ends. A hook registration failure stops the process with an
 error rather than quietly running without it. Plan mode blocks known edits and commands, and other tools get an
 approval card. Subscription logins record estimates outside your spend limits; API-key logins record
-`billing='api'` and are checked against your spend limits before each turn. More in the
+`billing='api'` and are checked against your spend limits before each turn. The chat header shows what a session is
+doing (working, waiting for you, waiting on a background job, idle), and a turn left open by a background job is
+closed after a short grace period. In Auto, provably in-project commands skip the classifier, and a raw
+`Unity -batchmode` command is redirected to `headless-ops`' `unity.sh`. More in the
 [guide](docs/GUIDE.md#claude-code-sessions).
 
 ### Security model

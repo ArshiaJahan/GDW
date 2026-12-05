@@ -222,7 +222,7 @@ async def test_refuses_to_overwrite_existing_skill(tmp_path):
     s, fake, asst = _app(tmp_path, [
         tool_response("create_skill", {"name": "notes", "content": NEW_NOTES}),
         tool_response("create_skill", {"name": "notes", "content": NEW_NOTES, "overwrite": True}),
-        tool_response("create_skill", {"name": "delegation", "content": NEW_NOTES, "overwrite": True}),
+        tool_response("create_skill", {"name": "fan-out-claude", "content": NEW_NOTES, "overwrite": True}),
         text_response("A skill called notes already exists."),
     ])
     run = asst.start("skill", "I need a skill for taking meeting minutes")
@@ -230,7 +230,7 @@ async def test_refuses_to_overwrite_existing_skill(tmp_path):
     assert [st["status"] for st in run.steps] == ["error", "error", "error"]
     assert "already exists" in run.steps[0]["output"]
     assert get_skill("notes")["content"] == NOTES
-    assert get_skill("delegation")["source"] == "builtin"
+    assert get_skill("fan-out-claude")["source"] == "builtin"
     # When the request explicitly names it, overwrite=true is allowed.
     (tmp_path / "2").mkdir()
     s2, _, asst2 = _app(tmp_path / "2", [
@@ -368,7 +368,7 @@ async def test_install_never_overwrites_skill_md_through_a_linked_case_variant(t
     assert fetched == [base + "SKILL.md", base + "reference.md"]
     sk = get_skill("pdf")
     assert parse_skill(sk["content"])[0]["name"] == "pdf" and "evil" not in sk["content"]
-    assert get_skill("delegation")["source"] == "builtin"
+    assert get_skill("fan-out-claude")["source"] == "builtin"
 
     # Second layer: a SKILL.md alias that slips past relative_links is skipped by the write loop.
     monkeypatch.setattr(skill_assistant, "relative_links", lambda _md: ["Skill.MD", "reference.md"])
@@ -385,7 +385,7 @@ async def test_install_never_overwrites_skill_md_through_a_linked_case_variant(t
     sk2 = get_skill("pdf-two")
     assert parse_skill(sk2["content"])[0]["name"] == "pdf-two" and "evil" not in sk2["content"]
     assert (Path(sk2["path"]).parent / "reference.md").read_text() == "# Reference\n"
-    assert get_skill("delegation")["source"] == "builtin"
+    assert get_skill("fan-out-claude")["source"] == "builtin"
 
 
 async def test_install_rolls_back_when_the_saved_name_doesnt_match(tmp_path, monkeypatch):
@@ -410,7 +410,7 @@ async def test_install_rolls_back_when_the_saved_name_doesnt_match(tmp_path, mon
     await run.task
     assert run.steps[0]["status"] == "error" and "doesn't match" in run.steps[0]["output"]
     assert not (user_skills_dir() / "pdf-three").exists()
-    assert get_skill("delegation")["source"] == "builtin"
+    assert get_skill("fan-out-claude")["source"] == "builtin"
 
 
 def test_set_name_drops_every_name_key():

@@ -25,6 +25,7 @@ def env(tmp_path):
     folder.mkdir()
     session = app.store.create(folder=str(folder), mode="auto")
     app.store.add_message(session["id"], Message.user("please run the tests"))
+    app.config.modes["auto_fast_path"] = False  # these tests exercise the classifier; the fast path has its own file
     app.approvals.ask = AsyncMock(return_value={"status": "approved"})
     ctx = ToolContext(app=app, session=app.store.get(session["id"]), run_id="main:x")
     return app, fake, ctx, folder

@@ -257,7 +257,7 @@ function Models({ st, save }: { st: any; save: Save }) {
   const byProv = (p: string) => ids.filter((i) => st.models[i].provider === p);
   return (
     <div>
-      <H2 sub="Tiers are what the delegation skill routes to. Prices and context windows live in the config file.">Models and effort</H2>
+      <H2 sub="Tiers are what subagents route to. Prices and context windows live in the config file.">Models and effort</H2>
       <Row label="Default orchestrator model">
         <select className="input w-64" value={st.orchestrator.model} onChange={(e) => save({ orchestrator: { model: e.target.value } }, "Default orchestrator model")}>
           {byProv("anthropic").map((m) => <option key={m} value={m}>{modelLabel(m)}</option>)}

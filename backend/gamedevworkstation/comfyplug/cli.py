@@ -74,6 +74,14 @@ def build_parser():
     p.add_argument("file")
     p.add_argument("names", nargs="*", help="only items with these names (out file stem)")
     p.add_argument("--force", action="store_true", help="regenerate outputs that already exist")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--queue", dest="mode", action="store_const", const="queue",
+                   help="submit every item to ComfyUI first, collect results as they finish (survives a sleeping "
+                        "laptop; progress in <batch>.state.json). Default for a ComfyUI on another machine")
+    g.add_argument("--resume", dest="mode", action="store_const", const="queue",
+                   help="same as --queue: pick up a previous run from its state file")
+    g.add_argument("--sequential", dest="mode", action="store_const", const="sequential",
+                   help="one item at a time (default for a local ComfyUI)")
 
     p = sub.add_parser("loop", help="make a seamless loop from a raw sound (numpy + ffmpeg)")
     p.add_argument("src")
@@ -141,7 +149,7 @@ def main(argv=None):
             outs = run_any(a.file, a.out_dir, slots, a.ext or None, a.timeout, a.prefix)
             print(json.dumps({"ok": True, "out": outs}))
         elif a.cmd == "batch":
-            _, _, failed = run_batch_file(a.file, a.names, a.force)
+            _, _, failed = run_batch_file(a.file, a.names, a.force, a.mode)
             return 1 if failed else 0
         elif a.cmd == "loop":
             print(json.dumps(postaudio.make_loop(a.src, a.out, a.seconds, a.crossfade, a.lufs, a.skip), indent=1))

@@ -14,6 +14,7 @@
 - Assembly definitions per area (Runtime, Editor, Tests) keep recompiles small.
 - Enter Play Mode Options with Domain Reload off: reset statics in a `[RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]` method.
 - Editor-only code goes in an `Editor` folder or asmdef, or inside `#if UNITY_EDITOR`.
+- In-game UI (HUD, menus) defaults to uGUI: Canvas + TextMeshPro, CanvasScaler = Scale With Screen Size (e.g. 1920x1080 reference). `OnGUI`/IMGUI is for debug overlays only (it looks debug-grade and camera renders miss it); UI Toolkit only if the project already uses it.
 
 ## Checklist (new or reviewed script)
 - [ ] No lookups or allocations in Update/FixedUpdate/LateUpdate (run `cs_lint.py`).
@@ -21,4 +22,5 @@
 - [ ] No public mutable fields; tunables come from a config ScriptableObject (tuning.md).
 - [ ] No `?.` / `??` on Unity objects.
 - [ ] Statics reset for Domain Reload off.
+- [ ] No `OnGUI` outside debug tools; HUD/menus are uGUI (Canvas + TMP, Scale With Screen Size).
 - [ ] The class name matches the file name, inside a namespace.

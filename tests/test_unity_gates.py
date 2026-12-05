@@ -419,7 +419,7 @@ async def test_run_gate_tool(app, proj):
 
 async def test_one_time_offer_card(app, proj):
     fake(app)
-    s = session(app, proj, skills=["delegation", "compile-fix-loop"])
+    s = session(app, proj, skills=["fan-out-claude", "compile-fix-loop"])
     await turn(app, s["id"])
     (card,) = app.approvals.pending(s["id"])
     assert card["kind"] == "hook_preset" and card["payload"]["subject"] == "Turn on Unity gates for Game?"

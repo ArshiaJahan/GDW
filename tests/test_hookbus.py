@@ -76,7 +76,7 @@ async def test_zero_hooks_turn_is_unchanged(app, folder):
 
 def test_system_segments_match_legacy_layout(app):
     app.config.skills["disclosure"] = "full"  # a legacy session; progressive: tests/test_skill_disclosure.py
-    s = session(app)
+    s = session(app, skills=["graphify"])
     seg = app.runner.system_segments(s)
     legacy_skills = "Enabled skills:\n\n" + skills_prompt(s["settings"]["skills"])
     assert seg[0] == BASE_SYSTEM and seg[1] == legacy_skills and len(seg) == 3

@@ -441,6 +441,14 @@ async def decide(ctx: "ToolContext", kind: str, subject: str, payload: dict[str,
     key = f"{kind}\0{subject}"
     if key in st["decided"]:
         return st["decided"][key]
+    if kind == "run_command" and _cfg(ctx.app, "auto_fast_path", True) not in (False, "false", "off", 0):
+        from .auto_fast_path import fast_path_reason
+
+        cmd = payload.get("command") or subject
+        why = fast_path_reason(str(cmd), str(ctx.folder) if getattr(ctx, "folder", None) else None)
+        if why:  # provably ordinary in-project work: no model call, no card
+            _publish(ctx, kind, subject, "allow", why)
+            return "allow", why
     try:
         timeout = float(_cfg(ctx.app, "auto_classifier_timeout_s", DEFAULT_TIMEOUT_S))
         decision, reason = await asyncio.wait_for(_classify(ctx, kind, subject, payload), timeout)

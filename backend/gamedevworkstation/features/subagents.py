@@ -758,7 +758,7 @@ def _register_tools(app: "AppState", mgr: SubagentManager) -> None:
         return ToolOutput(mgr.compact_result(sub) + note, is_error=sub.status != "done", untrusted=f"subagent:{sub.name}")
 
     add("spawn_subagent",
-        "Launch a subagent for one unit of work (see the delegation and delegation-tiers skills). provider: claude|codex. tier: "
+        "Launch a subagent for one unit of work (see the fan-out-claude skill). provider: claude|codex. tier: "
         "claude.fast|claude.standard|claude.deep|codex.fast|codex.standard|codex.deep|codex.computer|codex.cli. "
         "OpenAI rule: fast/standard for regular coding, deep for complex coding and design, "
         "computer for computer use, screenshots and visual checks. effort: none|low|medium|high "

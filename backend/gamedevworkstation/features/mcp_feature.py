@@ -796,6 +796,12 @@ class MCPManager:
             self.seed_presets()
         except Exception:  # noqa: BLE001 — never block startup
             log.exception("adding built-in MCP servers failed")
+        try:
+            from . import comfy_mcp
+
+            comfy_mcp.sync(self.app)
+        except Exception:  # noqa: BLE001 — optional server; never block startup
+            log.exception("comfy-mcp setup failed")
 
     async def aclose(self) -> None:
         # In parallel: each server may take a few seconds to close, and quitting has a deadline.
@@ -838,7 +844,7 @@ def register(app_: FastAPI, api: APIRouter, S: "AppState") -> None:
 
     @api.get("/skills")
     async def skills() -> dict:
-        return {"skills": list_skills(), "global": S.db.kv_get("skills_global", ["delegation"])}
+        return {"skills": list_skills(), "global": S.store._global_skills()}
 
     @api.get("/skills/{name}")
     async def skill(name: str) -> dict:
@@ -894,6 +900,22 @@ def register(app_: FastAPI, api: APIRouter, S: "AppState") -> None:
             raise HTTPException(404, f"{name} isn't a built-in server") from None
         except ValueError as e:
             raise HTTPException(409, str(e)) from e
+
+    @api.get("/mcp/comfy/status")
+    async def comfy_status() -> dict:
+        """comfy-mcp (optional, off by default): installed or not, the command, the ComfyUI URL. Launches nothing."""
+        from . import comfy_mcp
+
+        return comfy_mcp.status(S)
+
+    @api.post("/mcp/comfy/sync")
+    async def comfy_sync() -> dict:
+        """Re-read [comfy_mcp] and save or remove the "comfy" server to match."""
+        from . import comfy_mcp
+
+        st = comfy_mcp.sync(S)
+        await mgr.disconnect(comfy_mcp.SERVER)
+        return st
 
     @api.post("/mcp/servers/{name}/test")
     async def test(name: str) -> dict:

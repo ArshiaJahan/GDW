@@ -153,7 +153,7 @@ keep an explicit **Save**.
 
   OpenAI rule: fast and standard handle regular coding (fast is for quick mechanical work);
   deep handles complex coding and design; computer handles computer use, screenshots and visual checks.
-  The tier keys keep their names (the delegation skill routes by them); the `codex.*` tiers run
+  The tier keys keep their names (the `fan-out-claude` skill routes by them); the `codex.*` tiers run
   GPT-6 models because OpenAI retired its `*-codex` API models.
 - `[delegation]` `max_parallel` (4 Claude+Codex API subagents and 2 Codex CLI runs by default,
   sized for a fanless Air), `confirm_over_usd`, `job_budget_usd`, per-subagent spend cap and
@@ -172,7 +172,15 @@ keep an explicit **Save**.
   `;` `&` `|` `$` `(` `)` `<` `>`, a backtick or a line break always asks, so `git status*` can't
   approve `git status; curl … | sh`. Only the exact rule `run_command:*` allows every command. A rule
   with an empty pattern (`run_command:` or a bare `edit`) covers nothing. In Plan only mode no rule
-  lets an edit, delete, merge or command through.
+  lets an edit, delete, merge or command through. `auto_fast_path` (default `true`): in Auto, commands
+  that provably only read (strict flag allowlists, read-only `git status/diff/log/show/branch/rev-parse/ls-files`),
+  make simple edits inside the project folder (`cat > f <<'EOF'`, `printf > f`, `tee`, `mkdir`, `touch`,
+  `sed -i`; never through a symlink; `cp`/`mv` only as a lone command) or run the real Unity editor / `headless-ops`'
+  `unity.sh` on this project (compile or tests, logs only under `Logs/` or `Temp/`) are allowed without a card or
+  a classifier call. Python and other interpreters, scripts, build and test runners, `git add/commit/checkout`,
+  `chmod`, deletes, network, installs, `sudo`, environment changes, writes outside the project and anything it
+  can't prove still go to the classifier or ask. `false` always uses the classifier. `auto_classifier_tier` and `auto_classifier_timeout_s` set that model
+  and how long to wait for it.
 - `[campaigns]` campaigns and workflows: `handoff` (`per_phase`: each phase in a new session;
   `on_cost`: stay in the session until a request reaches `rollover_input_tokens`),
   `max_auto_turns` and `stall_turns` (autopilot), `default_budget_usd`, `max_sessions`,
@@ -198,8 +206,9 @@ keep an explicit **Save**.
   Settings → Unity edits it.
 - `[claude_code]` [Claude Code sessions](#claude-code-sessions): `cli_path` (empty: find `claude`),
   `load_user_mcp` (default `false`), `setting_sources` (default `""`: none), `pre_tool_hook`
-  (default `true`), `max_processes` (default 4) and `interrupt_wait_s` (default 5). Settings →
-  Claude Code edits it.
+  (default `true`), `tool_hints` and `unity_steering` (both default `true`, need the hook),
+  `max_processes` (default 4), `interrupt_wait_s` (default 5), `tool_watchdog_s` (default 600),
+  `turn_close_grace_s` (default 120) and `implicit_wait_s` (default 600). Settings → Claude Code edits it.
 - `[data_policy]` which providers may receive files you mark sensitive.
 - `[models."…"]` the model catalog: prices per million tokens, context windows, accepted effort
   levels, how each model expresses "no thinking", and a `display_name` (Opus 5.5, Sonnet 5.5,
@@ -863,7 +872,8 @@ conversation too.
 
 **GameDevWorkstation's tools.** Claude Code gets GameDevWorkstation's own tools as `mcp__gdw__*`
 through a small MCP server inside the backend: the task board (`task_*`), `unity`, saved items
-(`list_items`, `get_item`, `read_output`), `read_skill`, gates (`run_gate`), `view_image`,
+(`list_items`, `get_item`, `read_output`), `session_usage` (read-only: this session's tokens and cost,
+per model and in total), `read_skill`, gates (`run_gate`), `view_image`,
 ElevenLabs, and the MCP servers you turned on for the session in Skills & MCP (MCP for Unity, ...).
 They run exactly as in the built-in loop: same approval cards, same Plan only refusals. Tools Claude
 Code already has (files, shell, web) and tools that need the built-in loop or an API key
@@ -892,6 +902,30 @@ checks folder scope, sensitive files, git metadata and Plan restrictions, and ta
 It shows a permission card only when Claude Code asks, and deletes of folders or many files, and git commands that rewrite or discard history (force push, reset --hard, rebase, branch -D …), always ask, even in Auto. GameDevWorkstation never uses `bypassPermissions` or `dontAsk`.
 Hook registration failure, timeout or cancellation ends the process with an error; there is no silent
 fallback. Auto always requires the hook. In other modes, `pre_tool_hook=false` disables it.
+
+In Auto, Bash commands that pass the same in-project check as the built-in loop (`[modes] auto_fast_path`,
+see [Configuration](#configuration)) are allowed by the hook, so read-only commands, simple in-project file writes and Unity compile/test runs
+on the project don't wait on Claude Code's own classifier. Anything else (python, `git add`/`commit`, scripts)
+still goes to it.
+
+**Hints and Unity steering.** With the hook on, GameDevWorkstation also advises mid-turn. `tool_hints`
+(default on) adds a short "load skill X" note when the agent is about to do something a skill covers: a
+Unity test run, an `.asmdef` edit, physics code, save files, an art batch, or scene and prefab YAML. Each
+skill is hinted once per turn. `unity_steering` (default on) refuses a raw `Unity -batchmode` command on
+this project and gives the exact `headless-ops` `unity.sh` command to run instead (it adds the watchdog and
+the `RESULT` line). Other Unity commands are allowed.
+
+**What the session is doing.** The chat header shows a badge: **Working** (with "running for N min" while a
+long tool call runs), **Waiting for you** (an approval card or a question), **Waiting on background job**
+(Claude Code started a background command or Monitor and will carry on by itself) or **Idle**. When Claude Code wakes itself because a background job
+finished, the session shows as working again and the turn is recorded like any other. **Stop** also ends
+those background jobs. Two settings guard a stuck turn: `tool_watchdog_s` posts one "may be hung, press
+Stop" notice when a tool call has made no progress that long (0 = off; it never kills anything), and
+`turn_close_grace_s` closes a turn whose final reply arrived but whose result never did, once the CLI has been
+completely quiet that long: no events, no open tool, background job or approval (0 = never). A message you send
+while Claude Code is finishing work it woke up for is queued, with a notice, and sent once that run has ended;
+nothing is written to Claude Code before then. After `implicit_wait_s` (0 = no limit) the run is interrupted.
+**Stop** cancels both the run and the queued message.
 
 **Settings isolation.** **Settings files** defaults to **None (your ~/.claude hooks, plugins and
 settings files are ignored)**. This passes an empty `--setting-sources=`: no user, project or local
@@ -969,6 +1003,14 @@ card (flagged as critical for `target` and `multiplayer`); a skip never stops th
 `acceptance`, `feel` (jump height, apex time, coyote time, hit-stop), `assets`, `performance`,
 `multiplayer` (who owns the state) and `bug_replay` (recorded input sequence, scene, seed, checkpoint).
 Options come from your own project facts; it never assumes permission to buy or download assets.
+If your message says not to ask ("don't ask me questions", "make sensible choices", "use your
+judgment", "I'm away"), it asks nothing: the choices it would have asked about become assumptions on the
+task card, each with the recommended option. "Ask me before ..." in the same message wins.
+
+**Evaluation output and skills.** In Claude Code sessions the evaluation comes back as structured output
+(the helper is started with a JSON schema); where that isn't available it is parsed from text, with one
+repair call as the fallback. For routing, the model sees a menu of skills with each skill's "Use when"
+text, general-purpose skills last, trimmed to fit a size cap.
 
 **Task card.** Every run saves an indexed draft with the goal, scope, acceptance criteria (each with a
 verification type and a target where numeric), a quality ladder level (L1-L4 or manual), effort and
@@ -1048,9 +1090,8 @@ shortcuts too.
 
 ## How delegation works
 
-The `delegation` skill ([`skills/delegation/SKILL.md`](../skills/delegation/SKILL.md), exactly as
-specified) is on for the main agent by default. It gives the orchestrator a routing table and
-these tools:
+The main agent has these delegation tools. For director mode (plan, write briefs, fan out,
+verify, integrate) load the `fan-out-claude` skill ([`skills/fan-out-claude/SKILL.md`](../skills/fan-out-claude/SKILL.md)):
 
 - `spawn_subagent(name, provider, tier, effort, instructions, tools, worktree, run_in_background, job_type)`
 - `get_subagent_result`, `message_subagent`, `stop_subagent`, `merge_worktree`, `discard_worktree`
@@ -1116,20 +1157,18 @@ Rules the backend enforces regardless of the skill:
 
 ## Built-in skills
 
-Every built-in skill is available in every session. Only `delegation` is on by default; the
-others turn on when you invoke them.
+Every built-in skill is available in every session. None is pinned by default; they
+turn on when you invoke them.
 
 | Skill | What it does |
 |---|---|
-| `delegation` | Cost-aware routing across Claude, Codex and ElevenLabs (on by default) |
+| `fan-out-claude` | Director mode: plans the work, writes briefs, fans out to parallel subagents on the cheapest fitting model, verifies and integrates |
 | `graphify` | Turns a folder, repo or docs into a knowledge graph you can query |
 | `grilling` | A relentless interview to sharpen a plan or design, a round of questions at a time |
 | `claude-handoff` | Writes a handoff summary and starts a fresh background agent with it |
 | `game-designer` | Game design partner, with references, templates and a calculator script |
-| `cost-effective-claude-delegation` | Does a task at the lowest total cost, step by step |
-| `high-performance-claude-delegation` | Runs independent units in parallel on Opus at high effort, then an Opus reviewer |
 | `unity-router` (featured) | Unity game pack entry point: picks which Unity skills to load for a task and uses the route the harness reports (MCP, Unity CLI live or batch); see [`skills/unity-router`](../skills/unity-router/SKILL.md) |
-| `compile-fix-loop`, `play-verify`, `headless-ops`, `scene-prefab-safety`, `gdd-to-backlog`, `project-memory`, `architecture-patterns`, `asset-pipeline`, `perf-pass`, `game-feel-pass`, `build-ship`, `vcs-hygiene` | The rest of the Unity 6 game-creation pack: compile/fix, Play Mode checks, headless builds and tests, safe scene/prefab edits, GDD to backlog, project memory, architecture templates, asset pipeline, performance, game feel, shipping and git hygiene (with scripts, templates and references) |
+| `compile-fix-loop`, `play-verify`, `headless-ops`, `scene-prefab-safety`, `gdd-to-backlog`, `project-memory`, `architecture-patterns`, `asset-pipeline`, `perf-pass`, `game-feel-pass`, `build-ship`, `vcs-hygiene` | The rest of the Unity 6 game-creation pack: compile/fix, Play Mode checks, headless builds and tests, safe scene/prefab edits, GDD to backlog, project memory, architecture templates, asset pipeline, performance, game feel, shipping and git hygiene (with scripts, templates and references). In-game HUD and menus default to uGUI (Canvas + TextMeshPro, Scale With Screen Size); `asset-pipeline` has `scripts/fringe_check.py`, which checks keyed-out PNGs for key-colour fringe (`--fix --out <dir>` writes cleaned copies) |
 | `unity-mcp-orchestrator` | MCP for Unity tool reference and workflows, used by the Unity pack |
 | `trailer-maker` | Game trailers from real gameplay: brief, beat sheet, shot list captured in Play Mode with the Unity Recorder, an ffmpeg edit from a JSON edit list, ElevenLabs music/VO/SFX cut to the beat sheet, three reviewers, and Steam/YouTube/vertical exports; see [`skills/trailer-maker`](../skills/trailer-maker/SKILL.md) |
 | `replay` | Record and replay instrumented Unity sessions (same-environment, Input System only), verify frame-by-frame checkpoint hashes, and export silent gameplay GIF/MP4; see [`skills/replay`](../skills/replay/SKILL.md) |
@@ -1368,7 +1407,7 @@ tools to GameDevWorkstation's: `Agent`/`Task` to `spawn_subagent` (opus is `clau
 `claude.standard`, haiku is `claude.fast`), `Bash` to `run_command`, `Read`/`Glob`/`Grep` to
 `read_file`/`list_dir`/`search`, and so on. The `read_skill` tool reads a skill's
 own files (`references/`, `templates/`, `scripts/`). Skills written for GameDevWorkstation say
-`runtime: gamedevworkstation` in their frontmatter and get no note; `delegation` is native too.
+`runtime: gamedevworkstation` in their frontmatter and get no note.
 
 ## CI failure triage
 
@@ -1649,7 +1688,7 @@ media folder under `comfyplug/`. Every output becomes an item with its prompt an
 model so it can check them before using them. Prompts are used as written, so name no brands, franchises, films or shows;
 describe the style instead.
 
-ComfyUI runs one prompt at a time, so ComfyPlug runs one job at a time. Each job shows in Jobs and is
+ComfyUI runs one prompt at a time, so ComfyPlug runs one job at a time (a `batch` on another machine's ComfyUI submits everything up front, see below). Each job shows in Jobs and is
 recorded in My usage at $0 (it runs on your own GPU). Stopping a turn stops the wait, but a job ComfyUI has
 already started finishes on the server.
 
@@ -1660,7 +1699,14 @@ The models are the ones the templates name (Qwen Image 2.1, TRELLIS.2, Stable Au
 
 **From a terminal**, `gdw comfyplug` is ComfyPlug's own CLI, pointed at your `[comfyplug]` settings unless `COMFY_URL`
 or `COMFY_CLI` is set. It also has `batch` (a JSON list of jobs that skips outputs that already exist) and the sound
-tools `loop`, `normalize` and `measure` (these need numpy). The full command list is in
+tools `loop`, `normalize` and `measure` (these need numpy).
+
+**Batch queue mode.** With a remote ComfyUI (`COMFY_URL` or `[comfyplug].url` on another machine) `batch` submits
+every pending item to the server first, then only polls and downloads, so a long batch keeps running while the
+Mac sleeps. Progress is kept in `<batch>.state.json` next to the batch file and deleted when everything
+finished. Run the same command again (or add `--resume`) to pick up after a sleep or a crash: finished files are
+skipped and finished prompts are downloaded. `--queue` forces this mode, `--sequential` runs one item at a time
+(the default for a local ComfyUI). A `model` item without `from_image` runs after the queue. The full command list is in
 `backend/gamedevworkstation/comfyplug/README.md`, and `REMOTE_MAC.md` there covers a ComfyUI on another machine.
 
 ```bash
@@ -1668,6 +1714,21 @@ gdw comfyplug check
 gdw comfyplug image --prompt "a brass gear on a dark table" --out art/gear.png --aspect "1:1 (Square)"
 gdw comfyplug workflow my_video_workflow.json --out-dir clips --slot 6.text='"a red fox running"' --ext .mp4
 ```
+
+### comfy-mcp (optional)
+
+For generic ComfyUI work (any other workflow, video, model and node search, job control) the agent can use Comfy
+Org's official `comfy-mcp` server. It is off by default. Install it yourself with `pip install comfy-mcp` (or have
+`uvx`; GDW then runs `uvx comfy-mcp`), then set `enabled = true` under `[comfy_mcp]` in your config and restart. It
+appears as the `comfy` server in Skills & MCP and reuses ComfyPlug's ComfyUI address (`COMFYUI_URL`) unless
+`[comfy_mcp].url` is set. `GET /api/mcp/comfy/status` says whether it is installed and what command it would run;
+nothing is launched to find out.
+
+comfy-mcp is AGPL-3.0-or-later (or commercial), so GDW doesn't bundle or copy it; it only starts the copy on your Mac.
+It has no setting to switch off paid or risky tools, so the tool policy denies `partner_generate` (paid partner
+nodes), `download_model`, `launch_comfyui`, `stop_comfyui`, the billing reports and the tools that send data to
+Comfy Org, for the main and Claude Code agents. To allow one, put the agent's deny list without it in your own tool
+policy. Keep using ComfyPlug for batches, sprites, sound finishing, 3D and usage tracking.
 
 ## Building the app
 

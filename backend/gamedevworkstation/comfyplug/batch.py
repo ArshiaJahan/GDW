@@ -80,10 +80,17 @@ def run_items(items, names=(), force=False):
     return ok, skipped, failed
 
 
-def run_batch_file(path, names=(), force=False):
+def run_batch_file(path, names=(), force=False, mode=None):
+    """mode: "queue" (submit everything up front, collect later; state in <batch>.state.json), "sequential"
+    (one item at a time), or None: queue for a server on another machine, sequential for a local one."""
     with open(path, encoding="utf-8") as f:
         items = json.load(f)
     if not isinstance(items, list) or any(not isinstance(i, dict) for i in items):
         raise client.ComfyError(f"{path}: a comfyplug batch is a JSON list of objects (old row-lists go through the "
                                 "old wrapper scripts)")
+    if mode is None:
+        mode = "queue" if client.is_remote() else "sequential"
+    if mode == "queue":
+        from . import queued
+        return queued.run_queued(items, names, force, queued.state_path(path), run_item)
     return run_items(items, names, force)

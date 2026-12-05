@@ -78,7 +78,8 @@ from ..store import remove_claude_code_folder, valid_claude_code_session
 from ..usage import BudgetExceeded, UsageScope
 from .claude_cli import LOGIN_HINT, CliProbe, redact
 from .gdw_mcp import PROMPT_TOOL, SERVER, GdwMcp, mount
-from .harnesses import (DEFER, DEFERRED_SDK_TOOLS, HOOK_TIMEOUT_S, _project_instructions, _prompt_text, ask_tool,
+from . import tool_hints
+from .harnesses import (DEFER, tool_advice, DEFERRED_SDK_TOOLS, HOOK_TIMEOUT_S, _project_instructions, _prompt_text, ask_tool,
                         make_gate, start_harness_span)
 
 if TYPE_CHECKING:
@@ -330,6 +331,28 @@ def _result_outcome(ev: dict) -> str:
     return "error" if ev.get("is_error") or str(ev.get("subtype") or "success") != "success" else "ok"
 
 
+BG_STOP_TOOLS = ("KillShell", "KillBash", "TaskStop", "BashKill")
+BG_TASK_ID = re.compile(r"(?:\bID|\bid|task_id|shell_id|\(task)[:=\s]+[`'\"]?([A-Za-z0-9_-]+)")  # Bash: "with ID: x"; Monitor: "(task x,"
+BG_DONE = ("completed", "complete", "failed", "killed", "stopped", "cancelled", "canceled", "error", "timeout",
+           "timed_out", "ended", "exited")
+TURN_CLOSE_GRACE_S = 120  # config: [claude_code].turn_close_grace_s (0 = never close a turn without its result)
+TOOL_WATCHDOG_S = 600  # config: [claude_code].tool_watchdog_s (0 = off)
+WATCH_TICK_S = 2
+IMPLICIT_WAIT_S = 600  # config: [claude_code].implicit_wait_s: how long a user message queues behind a self-woken run before that run is interrupted (0 = no limit)
+FINAL_STOP_REASONS = (None, "end_turn", "stop_sequence")  # a text-only reply that ends on anything else is not final
+
+
+def _notification_text(content: Any) -> str:
+    """The text of a CLI background-task notification in a user message's content, else ''."""
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        text = "\n".join(str(b.get("text") or "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+    else:
+        return ""
+    return text if "<task-notification>" in text or "<task_notification>" in text else ""
+
+
 @dataclass
 class Turn:
     sid: str
@@ -350,6 +373,7 @@ class Turn:
     span: Span | None = None
     stop_outcome: str | None = None
     preparing: bool = False
+    implicit: bool = False  # opened by GDW for work the CLI started itself (a background-task wake-up)
 
 
 class Proc:
@@ -375,8 +399,20 @@ class Proc:
         self._stream_id: str | None = None
         self._results_seen: set[tuple] = set()
         self._req = 0
+        # Lifecycle state: what the CLI is doing right now (see ClaudeCode.activity).
+        self.last_event_at = time.monotonic()
+        self.settled = False  # the last thing seen was a final reply or a CLI-owned result: a result should follow
+        self.stop_reason: str | None = None  # the stop_reason of the API message in progress (message_delta / assistant)
+        self.quiesced = False  # after Stop or a forced close: trailing events don't open an implicit turn
+        self.tools: dict[str, tuple[str, float]] = {}  # in-flight tool_use id → (name, started)
+        self.bg: dict[str, dict] = {}  # background jobs/monitors the CLI will wake itself for
+        self._bg_starts: dict[str, str] = {}  # tool_use id of a background start whose result hasn't come yet
+        self._warned: set[str] = set()  # tool_use ids the watchdog already posted its notice for
+        self.last_model: str | None = None
+        self.last_effort: str | None = None
         self.reader = asyncio.create_task(self._read())
         self._err_task = asyncio.create_task(self._read_stderr())
+        self.watch = asyncio.create_task(self._watch())
 
     @property
     def alive(self) -> bool:
@@ -395,9 +431,12 @@ class Proc:
             return  # The process exited while the prompt was being prepared.
         turn.preparing = False
         turn.t0 = time.monotonic()
+        self.last_event_at, self.settled, self.stop_reason, self.quiesced = turn.t0, False, None, False
+        self.last_model, self.last_effort = turn.model, turn.effort
         turn.usage_scope = scope
         turn.span = start_harness_span(self.app, HARNESS, self.sid, f"main:{self.sid}", turn.model,
                                        turn.effort, job_id=turn.jid)
+        self.mgr.publish_activity(self.sid)
         try:
             await self.send({"type": "user", "message": {"role": "user", "content": text},
                              "parent_tool_use_id": None, "session_id": "default"})
@@ -446,6 +485,10 @@ class Proc:
             except (ProcessLookupError, PermissionError):
                 pass
             self.mgr.mcp.revoke(self.sid, self.token)
+            self.watch.cancel()
+            self.bg.clear()
+            self._bg_starts.clear()
+            self.tools.clear()
             try:
                 self.mcp_file.unlink(missing_ok=True)
             except OSError:
@@ -465,6 +508,151 @@ class Proc:
                     fut.set_exception(RuntimeError("claude exited"))
             if self.turn:
                 self._finish_turn(self.turn, exited=True)
+            else:
+                self.mgr.publish_activity(self.sid)
+
+    # ---------------------------------------------- lifecycle tracking
+
+    def _track(self, ev: dict) -> None:
+        """Keep the facts the activity state is made of: tools in flight, background jobs, whether a result is due."""
+        t, sub = ev.get("type"), bool(ev.get("parent_tool_use_id"))
+        m = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+        before = (len(self.tools), len(self.bg))
+        if t == "assistant":
+            blocks = [b for b in m.get("content") or [] if isinstance(b, dict)]
+            uses = [b for b in blocks if b.get("type") == "tool_use"]
+            for b in uses:
+                self._tool_started(b)
+            if not sub:
+                if m.get("stop_reason"):
+                    self.stop_reason = str(m["stop_reason"])
+                self.settled = (not uses and self.stop_reason in FINAL_STOP_REASONS
+                                and any(b.get("type") == "text" and b.get("text") for b in blocks))
+        elif t == "stream_event":
+            e = ev.get("event") or {}
+            if not sub and e.get("type") == "message_start":
+                self.settled, self.stop_reason = False, None
+            elif not sub and e.get("type") == "message_delta":
+                self.stop_reason = str((e.get("delta") or {}).get("stop_reason") or "") or self.stop_reason
+                if self.stop_reason not in FINAL_STOP_REASONS:
+                    self.settled = False
+        elif t == "user":
+            if not sub:
+                self.settled = False
+            content = m.get("content")
+            blocks = content if isinstance(content, list) else []
+            for b in blocks:
+                if isinstance(b, dict) and b.get("type") == "tool_result":
+                    self._tool_finished(str(b.get("tool_use_id") or ""), _block_text(b.get("content")),
+                                        bool(b.get("is_error")))
+            if text := _notification_text(content):
+                self._note_notification(text)
+        if (len(self.tools), len(self.bg)) != before:
+            self.mgr.publish_activity(self.sid)
+
+    def _tool_started(self, b: dict) -> None:
+        tid, name = str(b.get("id") or ""), str(b.get("name") or "")
+        inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+        if tid:
+            self.tools[tid] = (name, time.monotonic())
+        if tid and (name == "Monitor" or (name == "Bash" and inp.get("run_in_background"))):
+            self._bg_starts[tid] = name
+        elif name in BG_STOP_TOOLS:
+            self._bg_drop(str(inp.get("task_id") or inp.get("shell_id") or inp.get("bash_id") or ""))
+
+    def _tool_finished(self, tid: str, text: str, err: bool) -> None:
+        self.tools.pop(tid, None)
+        self._warned.discard(tid)
+        if (label := self._bg_starts.pop(tid, None)) is not None and not err:
+            found = BG_TASK_ID.search(text)
+            self.bg[tid] = {"label": label, "task_id": found.group(1) if found else "", "since": time.time()}
+
+    def _bg_drop(self, task_id: str) -> None:
+        for k in [k for k, v in self.bg.items() if task_id and task_id in (k, v.get("task_id"))]:
+            self.bg.pop(k, None)
+
+    def _note_notification(self, text: str) -> None:
+        """A `<task-notification>` is the CLI telling the model a background job or monitor changed. A finished,
+        failed or stopped one is no longer pending; progress events from a live monitor leave it in place."""
+        status = (re.search(r"<status>\s*([\w-]+)\s*</status>", text) or [None, ""])[1].lower()
+        if status not in BG_DONE:
+            return
+        found = re.search(r"<task-id>\s*([^<\s]+)\s*</task-id>", text)
+        before = len(self.bg)
+        if found:
+            self._bg_drop(found.group(1))
+        if len(self.bg) == before and self.bg:  # an id we never saw: assume the oldest job is the one that ended
+            self.bg.pop(next(iter(self.bg)))
+
+    def _wakes(self, ev: dict) -> bool:
+        """Does this event show the CLI working with no GDW turn open (a self-woken turn)?"""
+        if ev.get("parent_tool_use_id"):
+            return False
+        t = ev.get("type")
+        if t == "user" and _notification_text((ev.get("message") or {}).get("content")):
+            self.quiesced = False  # a task notification is a clear new wake signal
+            return True
+        if t in ("assistant", "stream_event"):
+            return not self.quiesced  # trailing events of an interrupted/force-closed turn are not new work
+        return False
+
+    def _open_implicit(self) -> Turn:
+        """Treat a self-woken burst of work as a turn of its own, so messages, usage and status are right."""
+        mgr, sid = self.mgr, self.sid
+        model = self.last_model or mgr._model(self.app.store.get(sid) or {"settings": {}})
+        turn = Turn(sid=sid, model=model, effort=self.last_effort, jid=None, gate=mgr._gate(sid), implicit=True,
+                    usage_scope=UsageScope(sid, None))
+        turn.span = start_harness_span(self.app, HARNESS, sid, f"main:{sid}", model, self.last_effort)
+        self.turn = turn
+        self.last_used = time.monotonic()
+        log.info("claude_code: %s woke itself (background task); opened an implicit turn", sid)
+        if not self.app.runner.is_running(sid):
+            self.app.store.update(sid, status="running", last_error=None)
+        mgr.publish_activity(sid)
+        return turn
+
+    async def _watch(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(max(0.05, float(self.mgr.cfg.get("watch_tick_s", WATCH_TICK_S))))
+                if not self.alive:
+                    return
+                try:
+                    self._check()
+                except Exception:  # noqa: BLE001 — the watchdog never stops the session
+                    log.warning("claude_code: lifecycle check failed", exc_info=True)
+        except asyncio.CancelledError:
+            pass
+
+    def _check(self) -> None:
+        mgr, sid, now = self.mgr, self.sid, time.monotonic()
+        idle = now - self.last_event_at
+        waiting = mgr.pending_approvals(sid) > 0
+        turn = self.turn
+        grace = float(mgr.cfg.get("turn_close_grace_s", TURN_CLOSE_GRACE_S) or 0)
+        # Close only when the CLI is demonstrably idle for the whole window: `idle` is measured from the LAST
+        # event of any kind (stream, system/hook/compaction, tool results), so a busy CLI keeps resetting it.
+        # A user turn also needs its final reply (`settled`); a self-woken one has no such marker.
+        if (turn and not turn.preparing and (self.settled or turn.implicit) and grace > 0 and idle >= grace
+                and not self.tools and not self.bg and not waiting):
+            why = (f"no event of any kind for {idle:.0f}s after "
+                   f"{'the final reply' if self.settled else 'a self-woken run'} (stop_reason "
+                   f"{self.stop_reason or 'unknown'}), no open tool, background task or approval; "
+                   f"the process is alive and idle, so the turn was closed without its result")
+            log.warning("claude_code: %s: %s", sid, why)
+            if turn.jid:
+                self.app.jobs.log(turn.jid, f"[watchdog] {why}\n")
+            self._finish_turn(turn, outcome="no_result")
+            return
+        limit = float(mgr.cfg.get("tool_watchdog_s", TOOL_WATCHDOG_S) or 0)
+        if limit > 0 and self.tools and not waiting and idle >= limit:
+            tid, (name, _t0) = next(reversed(self.tools.items()))
+            if tid not in self._warned:
+                self._warned.add(tid)
+                mgr.notice(sid, "tool_watchdog",
+                           f"The {name or 'tool'} call has shown no progress for {idle / 60:.0f} min and may be "
+                           f"hung. Nothing was stopped. Press Stop to interrupt it; the conversation is kept.")
+        mgr.publish_activity(sid)
 
     # -------------------------------------------------------- events
 
@@ -492,7 +680,11 @@ class Proc:
             if (task := self._inflight.pop(ev.get("request_id"), None)) is not None:
                 task.cancel()
             return
+        self.last_event_at = time.monotonic()
+        self._track(ev)
         turn, app = self.turn, self.app
+        if turn is None and self._wakes(ev):
+            turn = self._open_implicit()
         if t == "system":
             self._on_system(ev, turn)
             return
@@ -536,6 +728,7 @@ class Proc:
                 asyncio.create_task(self.kill())
                 return
             self.inited = True
+            self.quiesced = False
             if valid_claude_code_session(cs := ev.get("session_id")):
                 self.cc_session = cs
                 cur = (app.store.get(sid) or {}).get("settings") or {}
@@ -700,13 +893,17 @@ class Proc:
             if key in self._results_seen:
                 return
             self._results_seen.add(key)
-        if turn is None or turn is not self.turn or turn.preparing or _injected_result(ev):
+        if (turn is None or turn is not self.turn or turn.preparing
+                or (_injected_result(ev) and not turn.implicit)):
             # A CLI-owned result has usage but no task snapshot from this dispatch. It still flushes the tool
             # results gathered so far and records under the live turn's model and effort, but never ends that
             # turn or its span.
             self._open = None
             self._flush_results(turn)
             self.mgr.record_usage(self.sid, ev, turn, scope=UsageScope(self.sid, None))
+            # An origin-tagged result can be the one that ends the user's own turn (a task notification merged
+            # into it). If nothing else follows, the watchdog below closes the turn instead of leaving it open.
+            self.settled = True
             return
         outcome = _result_outcome(ev)
         try:
@@ -733,6 +930,9 @@ class Proc:
         self.turn = None
         self._stream_id = None
         self._open = None
+        self.settled = False
+        self.quiesced = outcome in ("no_result", "interrupted", "cancelled") or bool(turn.stop_outcome)
+        self.tools.clear()
         span, turn.span = turn.span, None
         scope, turn.usage_scope = turn.usage_scope, None
         try:
@@ -743,7 +943,11 @@ class Proc:
                                                   self.billing, turn.t0, scope=scope)
             self.app.bus.publish("agent.status", {"kind": None}, self.sid)
             self._flush_results(turn)
+            if turn.implicit and not self.app.runner.is_running(self.sid):
+                self.app.store.update(self.sid, status="idle")
+                self.app.bus.publish("agent.idle", {}, self.sid)
         finally:
+            self.mgr.publish_activity(self.sid)
             if not turn.done.done():
                 turn.done.set_result({"exited": exited, "code": self.proc.returncode})
 
@@ -832,7 +1036,8 @@ def _est_tokens(text: str) -> int:
     return (len(text) + 3) // 4
 
 
-def helper_argv(cli: str, *, session_id: str, model: str, effort: str | None, budget_usd: float | None = None) -> list[str]:
+def helper_argv(cli: str, *, session_id: str, model: str, effort: str | None, budget_usd: float | None = None,
+                json_schema: dict | None = None) -> list[str]:
     """The prompt improver's helper conversation: its own session id, every tool off (empty --tools and
     --allowedTools, everything named in --disallowedTools), no MCP servers (strict, none given), no
     user/project/local settings, nothing saved to disk."""
@@ -847,6 +1052,8 @@ def helper_argv(cli: str, *, session_id: str, model: str, effort: str | None, bu
              f"--append-system-prompt={HELPER_SYSTEM}"]
     if budget_usd and budget_usd > 0:  # the CLI stops the conversation once its own cost estimate reaches this
         argv.append(f"--max-budget-usd={budget_usd:.4f}")
+    if json_schema:  # structured output: the reply's `result` event carries `structured_output`
+        argv += ["--json-schema", json.dumps(json_schema, separators=(",", ":"))]
     return argv
 
 
@@ -868,6 +1075,8 @@ class HelperConv:
         self.model_name = str(cfg["model"])
         self.cc_session = str(uuid.uuid4())
         self.proc: asyncio.subprocess.Process | None = None
+        self._want_schema: dict | None = None
+        self.schema: dict | None = None  # the --json-schema the running process was started with
         self.stderr = ""
         self.failure = ""  # why the last ask returned None
         self.calls = 0
@@ -879,11 +1088,11 @@ class HelperConv:
     async def __call__(self, prompt: str) -> str | None:
         return await self.ask(prompt)
 
-    async def ask(self, prompt: str) -> str | None:
+    async def ask(self, prompt: str, json_schema: dict | None = None) -> str | None:
         with self.app.usage.scope(self.sid):
-            return await self._ask(prompt)
+            return await self._ask(prompt, json_schema)
 
-    async def _ask(self, prompt: str) -> str | None:
+    async def _ask(self, prompt: str, json_schema: dict | None = None) -> str | None:
         self.failure = ""
         try:
             check_effort(self.effort, None, self.run_id)  # right before dispatch; xhigh/max never reach the CLI
@@ -914,7 +1123,7 @@ class HelperConv:
         self.span = span
         outcome = "cancelled"  # stays this if the ask is cancelled
         try:
-            out = await self._dispatch(prompt, model)
+            out = await self._dispatch(prompt, model, json_schema)
             outcome = "ok" if out is not None else "timeout" if self.failure == "timeout" else "error"
             return out
         except Exception:
@@ -924,9 +1133,15 @@ class HelperConv:
             self.span = None
             span.end(outcome)
 
-    async def _dispatch(self, prompt: str, model: str) -> str | None:
+    async def _dispatch(self, prompt: str, model: str, json_schema: dict | None = None) -> str | None:
         try:
+            # --json-schema is an argv flag, fixed for the life of the process: a different schema (or none)
+            # than the running helper was started with means a fresh process (and conversation).
+            if self.proc is not None and self.proc.returncode is None and self.schema != json_schema:
+                await self.aclose()
+                self.cc_session = str(uuid.uuid4())
             if self.proc is None or self.proc.returncode is not None:
+                self._want_schema = json_schema
                 await self._spawn(model)
             self.calls += 1
             assert self.proc and self.proc.stdin
@@ -948,6 +1163,7 @@ class HelperConv:
     async def _spawn(self, model: str) -> None:
         from .claude_cli import child_env
 
+        self.schema = json_schema = self._want_schema
         cli = (self.mgr.probe.cached() or {}).get("path")
         if not cli:
             raise RuntimeError("The claude CLI isn't installed.")
@@ -955,7 +1171,7 @@ class HelperConv:
         if self.billing == "api" and (left := self.app.usage.headroom(self.sid, self.run_id)) is not None:
             budget = min(budget, left)
         argv = helper_argv(cli, session_id=self.cc_session, model=model, effort=self.effort,
-                           budget_usd=max(budget, 0.0001))
+                           budget_usd=max(budget, 0.0001), json_schema=json_schema)
         cwd = data_dir() / "claude_code" / self.sid / "helper"
         cwd.mkdir(parents=True, exist_ok=True)
         self.proc = await asyncio.create_subprocess_exec(*argv, cwd=str(cwd), stdin=asyncio.subprocess.PIPE,
@@ -996,7 +1212,11 @@ class HelperConv:
                 if ev.get("is_error") or str(ev.get("subtype") or "success") != "success":
                     self.failure = "budget" if "budget" in str(ev.get("subtype") or "") else "error"
                     return None
-                out = "\n\n".join(t for t in texts if t.strip()).strip() or str(ev.get("result") or "").strip()
+                so = ev.get("structured_output")  # --json-schema: the reply is a StructuredOutput tool call, no text
+                if so is not None and self.schema:
+                    out = json.dumps(so, ensure_ascii=False)
+                else:
+                    out = "\n\n".join(t for t in texts if t.strip()).strip() or str(ev.get("result") or "").strip()
                 if not out:
                     self.failure = "empty"
                 return out or None
@@ -1049,6 +1269,7 @@ class ClaudeCode:
         self._stopping: dict[str, asyncio.Task] = {}
         self._spawn_lock: dict[str, asyncio.Lock] = {}
         self._plans: dict[str, str] = {}  # session → the last plan text Claude Code wrote in Plan mode
+        self._act_last: dict[str, tuple] = {}  # session → what the last session.activity event said
 
     @property
     def cfg(self) -> dict:
@@ -1184,6 +1405,7 @@ class ClaudeCode:
 
     async def _run_turn(self, s: dict, scope: UsageScope) -> None:
         app, sid = self.app, s["id"]
+        tool_hints.reset_turn(sid)  # skill hints repeat once per turn
         if (t := self._stopping.get(sid)) and not t.done():
             await asyncio.wait([t], timeout=20)  # the previous turn's Stop is still winding down
         st = await self.probe.status()
@@ -1217,6 +1439,7 @@ class ClaudeCode:
         status = "failed"
         improved: Any = None  # the prompt improver's outcome: once per user turn, not once per resume retry
         try:
+            await self._queue_behind_implicit(sid)  # one turn at a time goes to the CLI
             for attempt in (0, 1):
                 try:
                     proc = await self._ensure(s, model, effort, resume)
@@ -1309,6 +1532,38 @@ class ClaudeCode:
             raise
         finally:
             app.jobs.finish(jid, status)
+
+    async def _queue_behind_implicit(self, sid: str) -> None:
+        """Hold a user message back while the CLI finishes work it started itself.
+
+        Nothing is written to the CLI until that run has ended (by its own result, the idle-grace close, or Stop),
+        so each result can only belong to the one turn in flight. After `implicit_wait_s` the run is interrupted
+        like Stop does. Stop while waiting cancels this task (CancelledError) and stop_activity ends the run."""
+        p = self.procs.get(sid)
+        if not (p and p.alive and p.turn is not None and p.turn.implicit):
+            return
+        self.notice(sid, "queued_behind_self_woken",
+                    "Claude Code is finishing work it started on its own; your message will be sent when it's done "
+                    "(Stop to cancel).")
+        limit = float(self.cfg.get("implicit_wait_s", IMPLICIT_WAIT_S) or 0)
+        deadline = time.monotonic() + limit if limit > 0 else None
+        interrupted = False
+        while True:
+            p = self.procs.get(sid)
+            implicit = p.turn if p and p.alive else None
+            if implicit is None or not implicit.implicit or interrupted:
+                return
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                log.info("claude_code: %s: self-woken run still going after %.0fs; interrupting it for the queued message",
+                         sid, limit)
+                interrupted = True
+                await p.interrupt(implicit, float(self.cfg.get("interrupt_wait_s", 5)))
+                continue
+            try:
+                await asyncio.wait_for(asyncio.shield(implicit.done), remaining)
+            except asyncio.TimeoutError:
+                pass
 
     def _route_skills(self, s: dict, improved: Any) -> str:
         """Load the prompt improver's suggested skills (up to 2) into this turn's request.
@@ -1464,7 +1719,7 @@ class ClaudeCode:
             cwd = session_cwd(s)
             sig = self._signature(s, cli, model, effort, cwd)
             cur = self.procs.get(sid)
-            if cur and cur.alive and cur.signature == sig and cur.turn is None and not cur.starting \
+            if cur and cur.alive and cur.signature == sig and (cur.turn is None or cur.turn.implicit) and not cur.starting \
                     and (cur.hook_ok or not self._requires_pre_tool_hook(s)):
                 return cur
             if cur:
@@ -1618,6 +1873,14 @@ class ClaudeCode:
         if self._plan_mode(sid) and is_plan_file(name, inp):
             self._note_plan(sid, name, inp)
             return {}  # Plan mode's plan file (ExitPlanMode reads it): the CLI's plan-mode rules, then decide()
+        ctx = None
+        if name != PROMPT_TOOL and not name.startswith(GDW_PREFIX):
+            # Advice first: a steering deny (raw `Unity -batchmode` -> unity.sh) must not wait on an approval card
+            # the gate would raise for a command that is refused anyway. A deny is always the safe outcome.
+            deny, ctx = tool_advice(self.app, self.app.store.get(sid) or {}, sid, name, inp)
+            if deny:
+                return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                               "permissionDecisionReason": deny}}
         if name == PROMPT_TOOL:
             why: str | None = "mcp__gdw__approve is Claude Code's permission handler, not a tool to call."
         elif name.startswith(GDW_PREFIX):
@@ -1625,11 +1888,13 @@ class ClaudeCode:
         else:
             gate = self._gate(sid)
             why = await gate(name, inp, tool_use_id or data.get("tool_use_id")) if gate else "This session no longer exists."
-        if why == DEFER:
-            return {}  # Claude Code decides, with mcp__gdw__approve handling any prompt
+        if why == DEFER:  # Claude Code decides, with mcp__gdw__approve handling any prompt
+            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": ctx}} if ctx else {}
         out: dict[str, Any] = {"hookEventName": "PreToolUse", "permissionDecision": "deny" if why else "allow"}
         if why:
             out["permissionDecisionReason"] = why
+        elif ctx:
+            out["additionalContext"] = ctx
         return {"hookSpecificOutput": out}
 
     async def approve(self, sid: str, args: dict) -> dict:
@@ -1809,8 +2074,66 @@ class ClaudeCode:
 
     async def purge_session(self, sid: str) -> None:
         self._plans.pop(sid, None)
+        self._act_last.pop(sid, None)
         await self.close_session(sid)
         remove_claude_code_folder(sid)
+
+    # --------------------------------------------------------- activity
+
+    def pending_approvals(self, sid: str) -> int:
+        try:
+            return sum(1 for a in self.app.approvals.pending(sid) if not a.get("stale"))
+        except Exception:  # noqa: BLE001 — a status read never fails
+            return 0
+
+    def activity(self, sid: str) -> dict:
+        """What the session is doing: working, waiting_for_user (an approval card or question is open),
+        waiting_on_background (the CLI has background jobs or monitors and will wake itself) or idle.
+        `running` is True for working and waiting_for_user, including turns the CLI started itself."""
+        p = self.procs.get(sid)
+        alive = bool(p and p.alive)
+        working = self.app.runner.is_running(sid) or bool(alive and p.turn)
+        approvals = self.pending_approvals(sid)
+        bg = len(p.bg) if alive else 0
+        if approvals and working:
+            state = "waiting_for_user"
+        elif working:
+            state = "working"
+        elif bg:
+            state = "waiting_on_background"
+        else:
+            state = "idle"
+        tool, tool_for = None, None
+        if alive and p.tools and not approvals:
+            name, started = next(reversed(p.tools.values()))
+            tool = name or None
+            tool_for = int(max(0.0, time.monotonic() - started))  # since the tool_use, not the last event
+        return {"state": state, "running": working, "tool": tool, "tool_running_for_s": tool_for,
+                "background_tasks": bg, "pending_approvals": approvals,
+                "self_woken": bool(alive and p.turn and p.turn.implicit)}
+
+    def publish_activity(self, sid: str) -> None:
+        """Tell the UI when the activity changed (a long tool call re-publishes every 30 s)."""
+        a = self.activity(sid)
+        key = (a["state"], a["tool"], (a["tool_running_for_s"] or 0) // 30 if a["tool"] else 0, a["background_tasks"],
+               a["pending_approvals"])
+        if self._act_last.get(sid) != key:
+            self._act_last[sid] = key
+            self.app.bus.publish("session.activity", a, sid)
+
+    async def stop_activity(self, sid: str) -> bool:
+        """Stop work the runner doesn't own: a self-woken turn, or background jobs the CLI is waiting on."""
+        p = self.procs.get(sid)
+        if not p or not p.alive:
+            return False
+        if p.turn is not None and p.turn.implicit:
+            await p.interrupt(p.turn, float(self.cfg.get("interrupt_wait_s", 5)))
+            return True
+        if p.turn is None and p.bg:
+            await self.close_session(sid)  # ends the background jobs with the process; the conversation resumes
+            self.publish_activity(sid)
+            return True
+        return False
 
     def info(self, sid: str) -> dict:
         s = self.app.store.get(sid) or {"settings": {}}
@@ -1818,7 +2141,7 @@ class ClaudeCode:
         cs = cs if valid_claude_code_session(cs) else None
         p = self.procs.get(sid)
         return {"session_id": cs, "resume_command": f"cd {shlex.quote(str(session_cwd(s)))} && claude --resume {cs}" if cs else None,
-                "running": bool(p and p.alive), "busy": bool(p and p.turn)}
+                "running": bool(p and p.alive), "busy": bool(p and p.turn), "activity": self.activity(sid)}
 
 
 def register(app_: FastAPI, api: APIRouter, S: "AppState") -> None:

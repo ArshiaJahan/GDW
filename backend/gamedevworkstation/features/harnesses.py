@@ -52,6 +52,21 @@ PROJECT_INSTRUCTIONS_MAX_CHARS = 40_000
 SDK_MODE = {"ask": "default", "accept_edits": "acceptEdits", "plan": "plan", "auto": "auto"}
 log = logging.getLogger(__name__)
 DEFER = "defer"
+
+
+def tool_advice(app: Any, session: dict, sid: str, name: str, inp: dict) -> tuple[str | None, str | None]:
+    """(deny reason, extra context) from features/tool_hints for a call GDW's gate didn't refuse: the Unity
+    steering deny (raw `Unity -batchmode` -> the unity.sh command) or a skill hint / --timeout nudge."""
+    try:
+        from . import tool_hints
+
+        adv = tool_hints.pre_tool_advice(app, {**(session or {}), "id": sid}, name, inp if isinstance(inp, dict) else {})
+    except Exception:  # noqa: BLE001 — advice never breaks a tool call
+        log.exception("tool_hints failed")
+        return None, None
+    if adv.get("decision") == "deny":
+        return str(adv.get("reason") or "Use the project's unity.sh instead."), None
+    return None, (adv.get("additional_context") or adv.get("reason") or None)
 # Recap of earlier turns for a provider thread that starts without them (bounded).
 RECAP_MESSAGES = 12
 RECAP_MESSAGE_CHARS = 400
@@ -237,6 +252,14 @@ def make_gate(app: "AppState", session: Callable[[], dict], cwd: Path,
             # Claude Code's classifier.
             if name == "Bash" and (why := always_ask_reason(str(inp.get("command", "")), str(cwd))):
                 return await ask_tool(app, sid, cwd, name, inp, why)
+            # Reads, in-project edits and the project's own tools are allowed outright, so Claude Code's
+            # classifier never turns routine work into a card (auto_fast_path; anything unproven still defers).
+            if name == "Bash" and (getattr(app.config, "modes", None) or {}).get("auto_fast_path", True) not in (
+                    False, "false", "off", 0):
+                from .auto_fast_path import fast_path_reason
+
+                if fast_path_reason(str(inp.get("command", "")), str(cwd)):
+                    return None
             return DEFER
         if name == "Bash" and app.approvals.allowlisted("run_command", inp.get("command", "")):
             return None
@@ -336,12 +359,19 @@ class Harnesses:
                     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                                    "permissionDecisionReason": why}}
                 return {}  # no say: the CLI's own rules, then can_use_tool (which asks), decide
+            # Advice first: a steering deny must not wait on an approval card the gate would raise.
+            deny, ctx = tool_advice(app, s, sid, name, data.get("tool_input") or {})
+            if deny:
+                return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                               "permissionDecisionReason": deny}}
             why = await gate(name, data.get("tool_input") or {}, tool_use_id or data.get("tool_use_id"))
             if why == DEFER:
-                return {}
+                return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": ctx}} if ctx else {}
             out: dict[str, Any] = {"hookEventName": "PreToolUse", "permissionDecision": "deny" if why else "allow"}
             if why:
                 out["permissionDecisionReason"] = why
+            elif ctx:
+                out["additionalContext"] = ctx
             return {"hookSpecificOutput": out}
 
         async def can_use_tool(name: str, inp: dict, ctx: Any):

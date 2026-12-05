@@ -60,11 +60,11 @@ def test_saving_a_key_in_the_ui_sticks_in_dev(tmp_path, no_keyring, monkeypatch)
 def test_state_reports_the_default_skills(tmp_path):
     s = AppState(db_path=tmp_path / "s.db")
     with TestClient(create_app("t", s)) as c:
-        assert c.get("/api/state", headers=H).json()["default_skills"] == ["delegation"]
-        c.post("/api/skills/global", json={"names": ["delegation", "notes"]}, headers=H)
+        assert c.get("/api/state", headers=H).json()["default_skills"] == []
+        c.post("/api/skills/global", json={"names": ["fan-out-claude", "notes"]}, headers=H)
         st = c.get("/api/state", headers=H).json()
         new = c.post("/api/sessions", json={}, headers=H).json()
-        assert st["default_skills"] == ["delegation", "notes"] == new["settings"]["skills"]
+        assert st["default_skills"] == ["fan-out-claude", "notes"] == new["settings"]["skills"]
 
 
 def test_missing_assets_are_404_not_the_app_page(tmp_path, monkeypatch):

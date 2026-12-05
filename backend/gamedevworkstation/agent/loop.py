@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 
 BASE_SYSTEM = """You are the main agent in GameDevWorkstation, a personal agent harness on the user's Mac.
 You plan work, do small things yourself, and delegate larger or parallel work to subagents
-(Claude or OpenAI/Codex models) with spawn_subagent, following the delegation skill.
+(Claude or OpenAI/Codex models) with spawn_subagent (load the fan-out-claude skill for director mode).
 You can also generate speech, transcribe audio, and make sound effects and music with the ElevenLabs tools.
 
 Rules:
@@ -127,7 +127,7 @@ class AgentRunner:
         mp = d.get("max_parallel", {}) or {}
         seg.append(f"Session folder: {folder}\nMode: {mode.get(session['mode'], session['mode'])}\n"
                    f"Model tiers: {tiers}\n"
-                   "Tier policy: when you spawn a subagent, follow the delegation-tiers skill; where it differs from the delegation skill's routing table, delegation-tiers wins. Opus (claude.deep) subagents need the user's approval.\n"
+                   "Tier policy: Opus (claude.deep) subagents need the user's approval.\n"
                    f"Delegation: max_parallel {mp.get('claude_codex', 4)} API subagents + {mp.get('codex_cli', 2)} "
                    f"Codex CLI runs; confirm_over_usd = {d.get('confirm_over_usd')}; "
                    f"job_budget_usd = {d.get('job_budget_usd')}\nToday: {dt.date.today().isoformat()}"

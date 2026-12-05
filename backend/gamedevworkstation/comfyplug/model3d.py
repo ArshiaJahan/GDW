@@ -16,6 +16,7 @@ from . import client
 from .image import generate_image
 
 TEMPLATE = "trellis2_i2m.json"
+EXTS = [".glb", ".gltf", ".obj", ".fbx"]
 REF_PROMPT = ("A single {prompt}. One isolated object, centered, fully in frame with margin, {view}, even soft "
               "studio lighting, plain light grey seamless background, no shadow on the background, "
               "no text, no logos.")
@@ -58,6 +59,30 @@ def _glb_score(path):
         return (-1, 0, 0)
 
 
+def model_slots(server_image, base, seed=1, faces=12000, texture=1024):
+    """The TRELLIS workflow slots for an image already uploaded as `server_image`."""
+    return {
+        "122.image": server_image,
+        "248.switch": True,
+        "316.value": True,
+        "12.seed": int(seed), "18.seed": int(seed), "3.seed": int(seed), "23.seed": int(seed),
+        "186.target_face_count": int(faces),
+        "147.texture_size": int(texture),
+        "288.value": max(int(texture) * 2, 1024),
+        "322.filename_prefix": "3d/comfyplug_" + base,
+    }
+
+
+def keep_best_model(files, out_glb):
+    """Copy the textured GLB out of the several files a TRELLIS run saves."""
+    files = sorted(files, key=lambda p: (p.lower().endswith(".glb"), _glb_score(p)), reverse=True)
+    print("downloaded: " + ", ".join(f"{os.path.basename(p)} {_glb_score(p)}" for p in files), file=sys.stderr)
+    if not files[0].lower().endswith(".glb"):
+        print(f"warning: falling back to {os.path.basename(files[0])} (not .glb)", file=sys.stderr)
+    client.ensure_parent(out_glb)
+    shutil.copy(files[0], out_glb)
+
+
 def make_reference(prompt, ref_out, image_seed=1, view="three-quarter front view"):
     """Step 1 only: the reference image TRELLIS will start from. Look at it before running the 3D step."""
     return generate_image(REF_PROMPT.format(prompt=prompt, view=view), ref_out, seed=image_seed)
@@ -85,25 +110,10 @@ def generate_model(prompt, out_glb, seed=1, view="three-quarter front view", ref
         return {"glb": None, "ref": image_path, "prompt_id": None}
 
     server_image = upload_image(image_path, base)
-    tex2 = max(int(texture) * 2, 1024)
-    slots = {
-        "122.image": server_image,
-        "248.switch": True,
-        "316.value": True,
-        "12.seed": int(seed), "18.seed": int(seed), "3.seed": int(seed), "23.seed": int(seed),
-        "186.target_face_count": int(faces),
-        "147.texture_size": int(texture),
-        "288.value": tex2,
-        "322.filename_prefix": "3d/comfyplug_" + base,
-    }
-    work, pid, files = client.run_workflow(TEMPLATE, slots, [".glb", ".gltf", ".obj", ".fbx"], timeout=1800)
+    slots = model_slots(server_image, base, seed, faces, texture)
+    work, pid, files = client.run_workflow(TEMPLATE, slots, EXTS, timeout=1800)
     try:
-        files.sort(key=lambda p: (p.lower().endswith(".glb"), _glb_score(p)), reverse=True)
-        print("downloaded: " + ", ".join(f"{os.path.basename(p)} {_glb_score(p)}" for p in files), file=sys.stderr)
-        if not files[0].lower().endswith(".glb"):
-            print(f"warning: falling back to {os.path.basename(files[0])} (not .glb)", file=sys.stderr)
-        client.ensure_parent(out_glb)
-        shutil.copy(files[0], out_glb)
+        keep_best_model(files, out_glb)
     finally:
         client.cleanup(work)
     return {"glb": out_glb, "ref": ref or from_image, "prompt_id": pid}

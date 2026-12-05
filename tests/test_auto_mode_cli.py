@@ -48,7 +48,8 @@ async def test_auto_gate_keeps_hard_checks_and_defers(auto_session, monkeypatch)
     assert proposed_edits == {"edit": target.resolve()}
     assert app.db.one("SELECT path, content FROM snapshots WHERE session_id=?", [session["id"]]) == {
         "path": str(target.resolve()), "content": b"before"}
-    assert await gate("Bash", {"command": "ls"}, "bash") == harnesses.DEFER
+    assert await gate("Bash", {"command": "ls"}, "bash") is None  # auto_fast_path: a read is allowed outright
+    assert await gate("Bash", {"command": "curl -s https://example.com"}, "net") == harnesses.DEFER  # unproven: Claude Code decides
     assert await gate("OtherTool", {}, "other") == harnesses.DEFER
     approvals.assert_not_called()
 
@@ -59,7 +60,7 @@ async def test_pre_tool_use_defers_to_cli_in_auto(auto_session, monkeypatch):
     sid = session["id"]
     approvals = AsyncMock(return_value={"status": "denied"})
     monkeypatch.setattr(app.approvals, "ask", approvals)
-    bash = {"tool_name": "Bash", "tool_input": {"command": "ls"}}
+    bash = {"tool_name": "Bash", "tool_input": {"command": "curl -s https://example.com"}}
 
     assert await cc.pre_tool_use(sid, bash) == {}
     outside = str(folder.parent / "outside.txt")
@@ -69,7 +70,7 @@ async def test_pre_tool_use_defers_to_cli_in_auto(auto_session, monkeypatch):
     approvals.assert_not_called()
 
     assert await cc.approve(sid, bash) == {"behavior": "deny", "message": "The user declined."}
-    approvals.assert_awaited_once_with(sid, "command", {"subject": "ls", "command": "ls", "cwd": str(folder)})
+    approvals.assert_awaited_once_with(sid, "command", {"subject": "curl -s https://example.com", "command": "curl -s https://example.com", "cwd": str(folder)})
 
 
 async def test_sdk_auto_mode_maps_and_defers(auto_session, monkeypatch):
@@ -84,7 +85,7 @@ async def test_sdk_auto_mode_maps_and_defers(auto_session, monkeypatch):
     async def fake_query(*, prompt, options):
         assert options.permission_mode == "auto"
         hook, = options.hooks["PreToolUse"][0].hooks
-        bash = {"command": "ls"}
+        bash = {"command": "curl -s https://example.com"}
         write = {"file_path": ".git/config"}
         assert await hook({"tool_name": "Bash", "tool_input": bash}, None, None) == {}
         denied = await hook({"tool_name": "Write", "tool_input": write}, None, None)
@@ -94,7 +95,7 @@ async def test_sdk_auto_mode_maps_and_defers(auto_session, monkeypatch):
         approvals.assert_not_called()
 
         assert (await options.can_use_tool("Bash", bash, None)).behavior == "allow"
-        approvals.assert_awaited_once_with(sid, "command", {"subject": "ls", "command": "ls", "cwd": str(folder)})
+        approvals.assert_awaited_once_with(sid, "command", {"subject": "curl -s https://example.com", "command": "curl -s https://example.com", "cwd": str(folder)})
         yield sdk.ResultMessage(subtype="success", duration_ms=10, duration_api_ms=10, is_error=False,
                                 num_turns=1, session_id="sdk_auto", total_cost_usd=0, usage={})
 
@@ -186,7 +187,7 @@ async def test_auto_bulk_delete_asks_and_decline_denies(auto_session, monkeypatc
 
     approvals.reset_mock()
     assert await gate("Bash", {"command": "rm keep.txt"}, "b3") == harnesses.DEFER
-    assert await gate("Bash", {"command": "pytest -q"}, "b4") == harnesses.DEFER
+    assert await gate("Bash", {"command": "pytest -q"}, "b4") == harnesses.DEFER  # project test runners run project code: classifier
     approvals.assert_not_called()
 
 
@@ -215,6 +216,25 @@ async def test_auto_git_history_rewrite_asks_and_decline_denies(auto_session, mo
     approvals.return_value = {"status": "denied"}
     assert await gate("Bash", {"command": cmd}, "g2") == "The user declined."
     approvals.reset_mock()
-    for ok in ("git push origin main", "git status", "git pull", "ls"):
+    for ok in ("git push origin main", "git pull"):
         assert await gate("Bash", {"command": ok}, "g3") == harnesses.DEFER
+    for ok in ("git status", "ls"):  # auto_fast_path
+        assert await gate("Bash", {"command": ok}, "g4") is None
+    approvals.assert_not_called()
+
+
+async def test_auto_fast_path_allows_in_project_work_without_a_card(auto_session, monkeypatch):
+    app, session, folder = auto_session
+    approvals = AsyncMock(return_value={"status": "denied"})
+    monkeypatch.setattr(app.approvals, "ask", approvals)
+    gate = harnesses.make_gate(app, lambda: session, folder, {})
+    split = (f"cd {folder}; python3 - <<'EOF'\nimport re\ns=open('Assets/Scripts/World.cs').read()\n"
+             "open('Assets/Scripts/Player.cs','w').write(s)\nEOF")
+    assert await gate("Bash", {"command": split}, "f1") == harnesses.DEFER  # python is never fast-pathed
+    cat = "cat > Assets/Scripts/Player.cs <<'EOF'\nclass Player {}\nEOF"
+    (folder / "Assets" / "Scripts").mkdir(parents=True, exist_ok=True)
+    assert await gate("Bash", {"command": cat}, "f1") is None
+    assert await gate("Bash", {"command": "cat > ../../outside.txt <<'EOF'\nx\nEOF"}, "f2") == harnesses.DEFER
+    app.config.modes["auto_fast_path"] = False
+    assert await gate("Bash", {"command": "ls"}, "f3") == harnesses.DEFER
     approvals.assert_not_called()

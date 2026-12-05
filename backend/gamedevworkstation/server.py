@@ -165,7 +165,7 @@ def create_app(token: str, state: AppState | None = None) -> FastAPI:
             "elevenlabs": c.elevenlabs, "sessions": c.sessions, "last_seq": S.bus.last_seq(), "paused_all": S.usage.paused_all,
             "features": {k: getattr(v, "available", True) for k, v in S.extensions.items()},
             "data_dir": str(data_dir()),
-            "default_skills": S.db.kv_get("skills_global", ["delegation"]),  # what a new session starts with
+            "default_skills": S.store._global_skills(),  # what a new session starts with
             "config_error": load_error(),  # config.toml was unreadable and set aside at startup
             "version": version_info(),
             "update": updates.pending_update() if (updates := S.extensions.get("updates")) else None,  # type: ignore[attr-defined]
@@ -238,7 +238,14 @@ def create_app(token: str, state: AppState | None = None) -> FastAPI:
         s = S.store.get(sid)
         if not s:
             raise HTTPException(404)
-        return {**s, "running": S.runner.is_running(sid)}
+        cc = S.extensions.get("claude_code")
+        if cc is not None:
+            act = cc.activity(sid)  # type: ignore[attr-defined]
+        else:
+            running = S.runner.is_running(sid)
+            act = {"state": "working" if running else "idle", "running": running, "tool": None,
+                   "tool_running_for_s": None, "background_tasks": 0, "pending_approvals": 0, "self_woken": False}
+        return {**s, "running": act["running"], "activity": act}
 
     @api.patch("/sessions/{sid}")
     async def patch_session(sid: str, body: dict = Body(...)) -> dict:
@@ -396,7 +403,10 @@ def create_app(token: str, state: AppState | None = None) -> FastAPI:
 
     @api.post("/sessions/{sid}/stop")
     async def stop_session(sid: str) -> dict:
-        return {"stopped": await S.runner.stop(sid, notice=True)}
+        stopped = await S.runner.stop(sid, notice=True)
+        if cc := S.extensions.get("claude_code"):  # self-woken turns and background waits aren't the runner's
+            stopped = await cc.stop_activity(sid) or stopped  # type: ignore[attr-defined]
+        return {"stopped": stopped}
 
     @api.post("/sessions/{sid}/clear")
     async def clear_session(sid: str) -> dict:

@@ -429,7 +429,7 @@ def fake_bridge(app, state=None):
     return b
 
 
-PROGRESSIVE = {"skill_mode": "progressive", "pinned_skills": ["delegation"], "loaded_skills": []}
+PROGRESSIVE = {"skill_mode": "progressive", "pinned_skills": ["fan-out-claude"], "loaded_skills": []}
 
 
 async def test_context_pack_unity_line_freezes_route_and_hides_mcp_skill(app, folder):

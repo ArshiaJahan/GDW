@@ -68,6 +68,7 @@ Service locator vs DI: the static `Services` map is enough for a solo 2D rogueli
 - Save files store ids, numbers, strings and RNG state only; never Unity object references, scene names that may be renamed, or floats used as keys.
 - One run seed per run, logged at start (`[RNG] run seed = N`) and stored in `RunState.seed`; separate streams (`map`, `loot`, `combat`) so extra loot rolls never change the map. Do not change `SeededRng` math: the golden-value test protects shared seeds and saved runs.
 - Pools: every pooled object resets itself in `IPoolable.OnSpawned`; never `Destroy` a pooled object, call `ReturnToPool()`; `ObjectPool<T>` is not thread-safe.
+- UI: in-game HUD and menus are uGUI (Canvas + TextMeshPro, CanvasScaler Scale With Screen Size) bound to `Variable<T>`/channels; `OnGUI` only for debug overlays; UI Toolkit only if the project already uses it.
 - Scene loading: never await the same `Awaitable` twice; never call `LoadContentAsync` while `IsLoading`; scenes not in the build list throw.
 - Assemblies: runtime code in `Game.Runtime` (no `UnityEditor` references outside `#if UNITY_EDITOR`), editor code in `Game.Editor` (Editor platform only), tests in `Game.Tests.EditMode`/`Game.Tests.PlayMode` with `UNITY_INCLUDE_TESTS`. Scripts outside any asmdef (Assembly-CSharp) can use `Game.Runtime`, but not the other way round.
 

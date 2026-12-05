@@ -4,8 +4,7 @@ A single agent is right for most solo work; a wave is for work that splits clean
 (e.g. one unit per `Assets/Game/<Kind>/<Item>/`). No Unity-specific worktree, Library/ or
 scene handling: a unit's worktree is a plain checkout.
 
-Agent tools (main only; offered when the delegation skill is pinned/enabled, the session folder
-is a git repo and `[fleet] enabled`; status/merge/close also while the session has an open wave):
+Agent tools (main only; offered when the session folder is a git repo and `[fleet] enabled`; status/merge/close also while the session has an open wave):
 - run_wave(name, units: [{name, tier?, effort?, instructions, scope: [paths], tools?, read_only?,
   after?, job_type?, max_turns?}], campaign_id?) -> starts the units in the background
 - wave_status(id, wait?, timeout_s?) -> units, scopes, HANDOFFs, merge queue, requeue list
@@ -464,12 +463,10 @@ class FleetManager:
     # ------------------------------------------------------ offered when
 
     def offered(self, session: dict) -> bool:
-        """run_wave: fleet on, delegation pinned (or enabled), the folder is a git repo."""
+        """run_wave: fleet on and the folder is a git repo (it used to also need the delegation skill)."""
         if not self.enabled() or not session:
             return False
-        st = _session_settings(session)
-        skills = set(st.get("pinned_skills") or []) | set(st.get("skills") or [])
-        return "delegation" in skills and _git_folder(session.get("folder"))
+        return _git_folder(session.get("folder"))
 
     def offered_followup(self, session: dict) -> bool:
         """wave_status / merge_wave / close_wave: as run_wave, or while the session has an open wave."""
@@ -1328,9 +1325,6 @@ async def campaign_phase_start(app: "AppState", campaign: dict, i: int, session_
         return "Fleet needs the project to be a git repository (units work in worktrees): do this phase here."
     if fm.stopped(session_id):
         return "Fleet is stopped for this session after 2 merge conflicts: do this phase here."
-    st = _session_settings(s)
-    if "delegation" not in set(st.get("pinned_skills") or []) | set(st.get("skills") or []):
-        app.store.update(session_id, settings={"skills": [*(st.get("skills") or []), "delegation"]})
     plan_note = (" The session is in Plan only mode, so only read_only units can run." if s.get("mode") == "plan"
                  else "")
     return (f"Fleet: this phase ({p.get('name') or i + 1}) can run as a wave. If its work splits into independent "

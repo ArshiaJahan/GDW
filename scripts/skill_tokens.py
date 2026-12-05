@@ -29,17 +29,17 @@ from gamedevworkstation.skills import get_skill, skill_load_text, skills_index, 
 UNITY_PIPELINE = ["unity-router", "compile-fix-loop", "play-verify", "headless-ops", "scene-prefab-safety",
                   "gdd-to-backlog", "project-memory", "architecture-patterns", "asset-pipeline", "perf-pass",
                   "game-feel-pass", "build-ship", "vcs-hygiene", "unity-mcp-orchestrator", "unity-practices"]
-PROGRESSIVE = {"skill_mode": "progressive", "pinned_skills": ["delegation"]}
+PROGRESSIVE = {"skill_mode": "progressive", "pinned_skills": []}
 
 
 def scenarios() -> list[tuple[str, dict]]:
-    pipeline = ["delegation", *UNITY_PIPELINE]
+    pipeline = list(UNITY_PIPELINE)
     return [
-        ("delegation only", {"skills": ["delegation"]}),
+        ("no skills", {"skills": []}),
         ("Unity pipeline (legacy)", {"skills": pipeline}),
         ("Unity pipeline (progressive)", {"skills": pipeline, **PROGRESSIVE, "loaded_skills": UNITY_PIPELINE[-3:]}),
-        ("graphify session (legacy)", {"skills": ["delegation", "graphify"]}),
-        ("graphify session (progressive)", {"skills": ["delegation", "graphify"], **PROGRESSIVE,
+        ("graphify session (legacy)", {"skills": ["graphify"]}),
+        ("graphify session (progressive)", {"skills": ["graphify"], **PROGRESSIVE,
                                             "loaded_skills": ["graphify"]}),
     ]
 

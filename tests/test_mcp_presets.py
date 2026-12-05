@@ -186,12 +186,12 @@ def test_invoking_a_unity_skill_enables_unity_for_the_session(env, connects):
 def test_connectors_card_skill_tick_enables_its_server(env):
     c, s, _, seen = env
     sid = c.post("/api/sessions", json={}, headers=H).json()["id"]
-    r = c.patch(f"/api/sessions/{sid}", json={"settings": {"skills": ["delegation", "compile-fix-loop"]}}, headers=H)
+    r = c.patch(f"/api/sessions/{sid}", json={"settings": {"skills": ["fan-out-claude", "compile-fix-loop"]}}, headers=H)
     assert r.status_code == 200 and r.json()["settings"]["connectors"] == {"unity": True}
     assert len(notices(seen, sid)) == 1
     # Unticking the skill leaves the server alone; other settings changes don't enable anything.
     c.patch(f"/api/sessions/{sid}", json={"settings": {"connectors": {"unity": False}}}, headers=H)
-    c.patch(f"/api/sessions/{sid}", json={"settings": {"skills": ["delegation"]}}, headers=H)
+    c.patch(f"/api/sessions/{sid}", json={"settings": {"skills": ["fan-out-claude"]}}, headers=H)
     c.patch(f"/api/sessions/{sid}", json={"title": "renamed"}, headers=H)
     assert s.store.get(sid)["settings"]["connectors"] == {"unity": False} and len(notices(seen, sid)) == 1
 

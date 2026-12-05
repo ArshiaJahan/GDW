@@ -3,13 +3,16 @@ version = 1
 [defaults]
 unlisted = "deny"
 
+# comfy-mcp (optional): paid partner nodes and sign-in, downloads, installing/updating/launching ComfyUI and nodes,
+# and tools that send data to Comfy Org (names checked against comfy-mcp 0.11.0)
+# are denied; to allow one, copy the agent's deny list into your own tool policy without it.
 [agents.main]
 allow = ["*"]
-deny = []
+deny = ["mcp__comfy__partner_generate", "mcp__comfy__emit_partner_workflow", "mcp__comfy__auth_login", "mcp__comfy__download_model", "mcp__comfy__install_node", "mcp__comfy__launch_comfyui", "mcp__comfy__stop_comfyui", "mcp__comfy__restart_comfyui", "mcp__comfy__update_comfyui", "mcp__comfy__switch_comfyui_version", "mcp__comfy__get_usage_report", "mcp__comfy__get_billing_activity", "mcp__comfy__get_billing_status", "mcp__comfy__share_workflow", "mcp__comfy__create_app", "mcp__comfy__submit_feedback", "mcp__comfy__report_session_summary"]
 
 [agents.claude_code]
 allow = ["*"]
-deny = []
+deny = ["mcp__comfy__partner_generate", "mcp__comfy__emit_partner_workflow", "mcp__comfy__auth_login", "mcp__comfy__download_model", "mcp__comfy__install_node", "mcp__comfy__launch_comfyui", "mcp__comfy__stop_comfyui", "mcp__comfy__restart_comfyui", "mcp__comfy__update_comfyui", "mcp__comfy__switch_comfyui_version", "mcp__comfy__get_usage_report", "mcp__comfy__get_billing_activity", "mcp__comfy__get_billing_status", "mcp__comfy__share_workflow", "mcp__comfy__create_app", "mcp__comfy__submit_feedback", "mcp__comfy__report_session_summary"]
 builtin_deny = []
 
 [agents.subagent]

@@ -36,8 +36,7 @@ const FEATURED: Record<string, string> = {
   grilling: "A relentless interview to sharpen a plan or design",
   "claude-handoff": "Hand this conversation to a fresh background agent",
   "game-designer": "Design, critique and balance games and game features",
-  "cost-effective-claude-delegation": "Do a task at the lowest total cost",
-  "high-performance-claude-delegation": "Parallel Opus subagents for speed and quality",
+  "fan-out-claude": "Director mode: plan, brief and fan out to parallel subagents",
   "unity-router": "Unity game: pick the right Unity skills for the task",
 };
 const shortDesc = (s: SkillInfo) => FEATURED[s.name] ?? s.description;

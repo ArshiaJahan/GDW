@@ -17,7 +17,7 @@ from gamedevworkstation.providers.fake import FakeProvider, text_response, tool_
 from gamedevworkstation.server import create_app
 
 H = {"Authorization": "Bearer t"}
-PROGRESSIVE = {"skill_mode": "progressive", "pinned_skills": ["delegation"], "loaded_skills": []}
+PROGRESSIVE = {"skill_mode": "progressive", "pinned_skills": ["fan-out-claude"], "loaded_skills": []}
 
 
 @pytest.fixture
@@ -57,7 +57,7 @@ def add_read(app, sid, name, *, path="", error=False):
     return result
 
 
-@pytest.mark.parametrize("names", [[], ["delegation"], ["delegation", "graphify", "postmortem"]])
+@pytest.mark.parametrize("names", [[], ["fan-out-claude"], ["fan-out-claude", "graphify", "postmortem"]])
 def test_legacy_system_segments_are_byte_equal(names):
     before = sk.skills_prompt(names)
     expected = ["Enabled skills:\n\n" + before] if before else []
@@ -67,7 +67,7 @@ def test_legacy_system_segments_are_byte_equal(names):
     assert sk.system_skill_segments({}) == []
 
 
-@pytest.mark.parametrize("name", ["delegation", "graphify", "play-verify"])
+@pytest.mark.parametrize("name", ["fan-out-claude", "graphify", "play-verify"])
 def test_load_text_matches_the_legacy_wrapper(name):
     expected = sk.skills_prompt([name])
     if expected.startswith(sk.TOOL_MAPPING_NOTE):
@@ -76,16 +76,19 @@ def test_load_text_matches_the_legacy_wrapper(name):
     assert sk.skill_load_text("missing") == ""
 
 
-def test_delegation_stays_pinned_even_if_pin_settings_omit_it():
+def test_nothing_is_pinned_by_default_and_removed_pins_are_ignored():
     settings = {**PROGRESSIVE, "pinned_skills": []}
-    assert sk.skill_load_text("delegation") in "\n".join(sk.system_skill_segments(settings))
-    assert "- delegation:" not in sk.skills_index(settings)
-    assert sk.skill_lru(settings, "delegation", 3) == []
+    assert '<skill name="fan-out-claude">' not in "\n".join(sk.system_skill_segments(settings))
+    assert "- fan-out-claude:" in sk.skills_index(settings)  # loadable on demand
+    old = {**PROGRESSIVE, "pinned_skills": ["delegation", "delegation-tiers"]}
+    assert sk.pinned_skill_names(old) == []
+    assert "<skill name=\"delegation" not in "\n".join(sk.system_skill_segments(old))
+    assert sk.skill_lru(old, "fan-out-claude", 3) == ["fan-out-claude"]
 
 
 def test_index_sorted_excludes_pins_and_limits_descriptions(app):
     app.config.skills["index_description_chars"] = 19
-    settings = {**PROGRESSIVE, "pinned_skills": ["delegation", "graphify"]}
+    settings = {**PROGRESSIVE, "pinned_skills": ["fan-out-claude", "graphify"]}
     index = sk.skills_index(settings)
     lines = [line for line in index.splitlines() if line.startswith("- ")]
     names = [line[2:].split(": ", 1)[0] for line in lines]
@@ -97,7 +100,7 @@ def test_index_sorted_excludes_pins_and_limits_descriptions(app):
                           "task is done; the 3 most recently loaded skills are kept when the conversation is "
                           "compacted.\n</skill-index>")
     system = sk.system_skill_segments(settings)
-    assert sk.skill_load_text("delegation") in system[0]
+    assert sk.skill_load_text("fan-out-claude") in system[0]
     assert sk.skill_load_text("graphify") in system[0]
     assert system.count(sk.TOOL_MAPPING_NOTE) == 1 and system[-1] == index
 
@@ -112,7 +115,7 @@ def test_index_hides_mcp_for_unity_skill_off_the_mcp_route(route, hidden):
     assert ("- unity-mcp-orchestrator:" not in sk.skills_index(settings)) == hidden
     assert "- unity-router:" in sk.skills_index(settings)
     # Pinned, it is still loaded in full (and read_skill doesn't look at the index).
-    pinned = {**settings, "pinned_skills": ["delegation", "unity-mcp-orchestrator"]}
+    pinned = {**settings, "pinned_skills": ["fan-out-claude", "unity-mcp-orchestrator"]}
     assert sk.skill_load_text("unity-mcp-orchestrator") in "\n".join(sk.system_skill_segments(pinned))
     assert sk.read_skill_file("unity-mcp-orchestrator", "")
 
@@ -120,25 +123,25 @@ def test_index_hides_mcp_for_unity_skill_off_the_mcp_route(route, hidden):
 def test_skill_snapshot_uses_turn_state_and_leaves_legacy_live():
     turn = TurnState("snapshot", 0)
     initial = sk.turn_skill_segments(PROGRESSIVE, turn)
-    changed = {**PROGRESSIVE, "pinned_skills": ["delegation", "graphify"]}
+    changed = {**PROGRESSIVE, "pinned_skills": ["fan-out-claude", "graphify"]}
     assert sk.turn_skill_segments(changed, turn) == initial
     initial.clear()  # callers cannot mutate the stored snapshot
     assert sk.turn_skill_segments(changed, turn)
     assert sk.turn_skill_segments(changed, TurnState("next", 0)) == sk.system_skill_segments(changed)
     legacy_turn = TurnState("legacy", 0)
-    assert sk.turn_skill_segments({"skills": ["delegation"]}, legacy_turn) == [
-        "Enabled skills:\n\n" + sk.skills_prompt(["delegation"])]
-    assert sk.turn_skill_segments({"skills": ["delegation", "graphify"]}, legacy_turn) == [
-        "Enabled skills:\n\n" + sk.skills_prompt(["delegation", "graphify"])]
+    assert sk.turn_skill_segments({"skills": ["fan-out-claude"]}, legacy_turn) == [
+        "Enabled skills:\n\n" + sk.skills_prompt(["fan-out-claude"])]
+    assert sk.turn_skill_segments({"skills": ["fan-out-claude", "graphify"]}, legacy_turn) == [
+        "Enabled skills:\n\n" + sk.skills_prompt(["fan-out-claude", "graphify"])]
     assert "skill_segments" not in legacy_turn.data
 
 
 def test_new_http_sessions_follow_disclosure_config_and_global_pins(env):
     c, app = env
-    app.db.kv_set("skills_global", ["delegation", "grilling"])
+    app.db.kv_set("skills_global", ["fan-out-claude", "grilling"])
     progressive = c.post("/api/sessions", json={}, headers=H).json()["settings"]
     assert progressive["skill_mode"] == "progressive"
-    assert progressive["pinned_skills"] == progressive["skills"] == ["delegation", "grilling"]
+    assert progressive["pinned_skills"] == progressive["skills"] == ["fan-out-claude", "grilling"]
     assert progressive["loaded_skills"] == []
     app.config.skills["disclosure"] = "full"
     legacy = c.post("/api/sessions", json={}, headers=H).json()["settings"]
@@ -150,7 +153,7 @@ def test_new_http_sessions_follow_disclosure_config_and_global_pins(env):
 def test_scheduled_sessions_follow_disclosure_config(env, mode):
     c, app = env
     app.config.skills["disclosure"] = mode
-    app.db.kv_set("skills_global", ["delegation", "grilling"])
+    app.db.kv_set("skills_global", ["fan-out-claude", "grilling"])
     task = c.post("/api/tasks", json={"name": "Skill check", "prompt": "follow the protocols",
                                     "schedule": "every:30m", "enabled": False}, headers=H).json()
     response = c.post(f"/api/tasks/{task['id']}/run", headers=H)
@@ -159,7 +162,7 @@ def test_scheduled_sessions_follow_disclosure_config(env, mode):
     wait_idle(c, sid)
     settings = app.store.get(sid)["settings"]
     assert settings["scheduled_task"] == task["id"]
-    assert settings["skills"] == ["delegation", "grilling"]
+    assert settings["skills"] == ["fan-out-claude", "grilling"]
     if mode == "progressive":
         assert settings["skill_mode"] == "progressive"
         assert settings["pinned_skills"] == settings["skills"] and settings["loaded_skills"] == []
@@ -176,7 +179,7 @@ def test_store_creation_defaults_do_not_migrate_existing_sessions(app):
     assert "skill_mode" not in app.store.get(sid)["settings"]
     settings = app.store.create()["settings"]
     assert settings["skill_mode"] == "progressive"
-    assert settings["pinned_skills"] == ["delegation"] and settings["loaded_skills"] == []
+    assert settings["pinned_skills"] == [] and settings["loaded_skills"] == []
 
 
 def test_invoking_inserts_once_before_user_and_reloads_after_clear(env, monkeypatch):
@@ -198,7 +201,7 @@ def test_invoking_inserts_once_before_user_and_reloads_after_clear(env, monkeypa
     assert messages[1].meta["invoked_skill"] == "postmortem"
     assert messages[1].text() == "Use the postmortem skill.\n\nmy plan"
     settings = app.store.get(sid)["settings"]
-    assert settings["loaded_skills"] == ["postmortem"] and settings["skills"] == ["delegation", "postmortem"]
+    assert settings["loaded_skills"] == ["postmortem"] and settings["skills"] == ["postmortem"]
     assert enabled == ["postmortem", "postmortem"]
     assert all(call.system == initial for call in app.fake.calls)
     assert app.store.get(sid)["title"] == "my plan"
@@ -208,7 +211,7 @@ def test_invoking_inserts_once_before_user_and_reloads_after_clear(env, monkeypa
     assert [m.meta["skill_load"] for m in app.runner.model_history(sid) if m.meta.get("skill_load")] == ["postmortem"]
 
 
-@pytest.mark.parametrize("skill", ["postmortem", "high-performance-claude-delegation"])
+@pytest.mark.parametrize("skill", ["postmortem", "graphify"])
 def test_legacy_invocation_has_no_load_and_keeps_full_system_prompt(env, skill):
     c, app = env
     app.config.skills["disclosure"] = "full"
@@ -220,24 +223,25 @@ def test_legacy_invocation_has_no_load_and_keeps_full_system_prompt(env, skill):
     assert messages[0].meta["invoked_skill"] == skill
     assert not any(m.meta.get("skill_load") for m in messages)
     assert "loaded_skills" not in app.store.get(sid)["settings"]
-    assert app.fake.calls[-1].system[1] == "Enabled skills:\n\n" + sk.skills_prompt(["delegation", skill])
+    assert app.fake.calls[-1].system[1] == "Enabled skills:\n\n" + sk.skills_prompt([skill])
 
 
 def test_pinned_invocation_does_not_take_an_lru_slot(env):
     c, app = env
+    app.db.kv_set("skills_global", ["fan-out-claude"])  # nothing is pinned by default
     sid = c.post("/api/sessions", json={}, headers=H).json()["id"]
-    c.post(f"/api/sessions/{sid}/messages", json={"skill": "delegation"}, headers=H)
+    c.post(f"/api/sessions/{sid}/messages", json={"skill": "fan-out-claude"}, headers=H)
     wait_idle(c, sid)
     assert app.store.get(sid)["settings"]["loaded_skills"] == []
     assert not any(m.meta.get("skill_load") for m in app.store.messages(sid))
-    assert sk.skill_load_text("delegation") in "\n".join(app.fake.calls[-1].system)
+    assert sk.skill_load_text("fan-out-claude") in "\n".join(app.fake.calls[-1].system)
 
 
 async def test_system_is_byte_identical_across_every_model_call_when_skills_are_read(app):
     s = app.store.create(**PROGRESSIVE)
     initial = app.runner.system_segments(s)
     app.fake.script = [tool_response("read_skill", {"name": n}) for n in
-                       ("graphify", "grilling", "game-designer", "postmortem", "graphify", "delegation")]
+                       ("graphify", "grilling", "game-designer", "postmortem", "graphify", "fan-out-claude")]
     app.fake.script.append(text_response("done"))
     app.store.add_message(s["id"], Message.user("follow these protocols"))
     await app.runner.start(s["id"])
@@ -245,7 +249,7 @@ async def test_system_is_byte_identical_across_every_model_call_when_skills_are_
     assert all(call.system == initial for call in app.fake.calls)
     settings = app.store.get(s["id"])["settings"]
     assert settings["loaded_skills"] == ["game-designer", "postmortem", "graphify"]
-    assert settings["skills"] == ["delegation"]
+    assert settings["skills"] == []
     updates = [e["data"] for e in app.bus.replay(0, s["id"]) if e["type"] == "session.updated"]
     assert any(e["settings"].get("loaded_skills") == settings["loaded_skills"] for e in updates)
     assert app.runner.system_segments(app.store.get(s["id"])) == initial
@@ -254,14 +258,14 @@ async def test_system_is_byte_identical_across_every_model_call_when_skills_are_
 async def test_turn_snapshot_survives_catalog_and_pin_changes_and_refreshes_next_turn(app):
     sk.save_skill("wp1-pinned", "---\nname: wp1-pinned\ndescription: Original pin.\n---\nOriginal pinned protocol")
     sk.save_skill("wp1-indexed", "---\nname: wp1-indexed\ndescription: Original index.\n---\nProtocol")
-    s = app.store.create(**{**PROGRESSIVE, "pinned_skills": ["delegation", "wp1-pinned"]})
+    s = app.store.create(**{**PROGRESSIVE, "pinned_skills": ["fan-out-claude", "wp1-pinned"]})
     sid = s["id"]
     initial = app.runner.system_segments(s)
 
     def edit_during_turn(req):
         sk.save_skill("wp1-pinned", "---\nname: wp1-pinned\ndescription: Updated pin.\n---\nChanged pinned protocol")
         sk.save_skill("wp1-indexed", "---\nname: wp1-indexed\ndescription: Changed index.\n---\nProtocol")
-        app.store.update(sid, settings={"pinned_skills": ["delegation", "graphify"]})
+        app.store.update(sid, settings={"pinned_skills": ["fan-out-claude", "graphify"]})
         app.config.skills["index_description_chars"] = 10
         assert app.runner.system_segments(app.store.get(sid)) == req.system
         breakdown = context_breakdown(app, sid)
@@ -452,7 +456,7 @@ def test_context_breakdown_splits_system_and_history_skills_without_double_count
     result = add_read(app, sid, "postmortem")
     ctx = context_breakdown(app, sid)
     split = ctx["skill_parts"]
-    assert split["pinned"] == cx.est("Enabled skills:\n\n" + sk.skill_load_text("delegation"))
+    assert split["pinned"] == cx.est("Enabled skills:\n\n" + sk.skill_load_text("fan-out-claude"))
     assert split["index"] > 0
     assert split["loaded"] == cx.est(sk.skill_load_text("grilling")) + sum(cx.block_tokens(result))
     assert ctx["parts"]["skills"] == sum(split.values())
@@ -472,4 +476,4 @@ def test_progressive_unity_pipeline_saves_at_least_30k_system_tokens():
     legacy = measurement.system_tokens(scenarios[1][1])
     progressive = measurement.system_tokens(scenarios[2][1])
     assert legacy - progressive >= 30_000, (legacy, progressive)
-    assert sk.skill_load_text("delegation") in "\n".join(sk.system_skill_segments(scenarios[2][1]))
+    assert "<skill-index>" in "\n".join(sk.system_skill_segments(scenarios[2][1]))

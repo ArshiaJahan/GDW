@@ -25,7 +25,7 @@ import pytest
 import uvicorn
 
 from gamedevworkstation.app import AppState
-from gamedevworkstation.config import data_dir
+from gamedevworkstation.config import data_dir, get_config
 from gamedevworkstation.core.types import Message, TextBlock, Usage
 from gamedevworkstation.features import claude_code as ccm
 from gamedevworkstation.features.claude_cli import LOGIN_HINT, child_env
@@ -730,7 +730,8 @@ async def rig(tmp_path, monkeypatch):
     exe = tmp_path / "fake-claude"
     exe.write_text(f"#!{sys.executable}\n" + FAKE.read_text())
     exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
-    app = AppState(db_path=tmp_path / "regressions.db")
+    # A private copy: get_config() is cached and shared, so tests that tune app.config.claude_code would leak.
+    app = AppState(config=get_config().model_copy(deep=True), db_path=tmp_path / "regressions.db")
     app.config.claude_code["cli_path"] = str(exe)
     app.listen_port = 8765  # Only written into MCP config; these tests never connect to it.
     cc = ccm.ClaudeCode(app)
@@ -2064,6 +2065,102 @@ def test_helper_argv_exact_shape():
         ccm.helper_argv("claude", session_id="nope", model="m", effort=None)
 
 
+def test_helper_argv_json_schema_flag_is_compact():
+    sid = "123e4567-e89b-42d3-a456-426614174000"
+    argv = ccm.helper_argv("claude", session_id=sid, model="m", effort=None,
+                           json_schema={"type": "object", "properties": {"a": {"type": "integer"}}})
+    assert argv[-2:] == ["--json-schema", '{"type":"object","properties":{"a":{"type":"integer"}}}']
+    assert "--json-schema" not in ccm.helper_argv("claude", session_id=sid, model="m", effort=None)
+
+
+async def test_helper_ask_accepts_and_forwards_json_schema(tmp_path, monkeypatch):
+    import inspect
+
+    assert "json_schema" in inspect.signature(ccm.HelperConv.ask).parameters
+    app = AppState(db_path=tmp_path / "h.db")
+    cc = ccm.ClaudeCode(app)
+    s = app.store.create(harness="claude_code")
+    helper = ccm.HelperConv(cc, s, "run1")
+    helper.billing = "subscription"
+    seen = []
+
+    async def dispatch(prompt, model, json_schema=None):
+        seen.append(json_schema)
+        return "{}"
+
+    monkeypatch.setattr(helper, "_dispatch", dispatch)
+    schema = {"type": "object"}
+    assert await helper.ask("p", json_schema=schema) == "{}" and seen == [schema]
+    assert await helper.ask("p") == "{}" and seen == [schema, None]
+
+
+# ------------------------------------------------ PreToolUse advice (tool_hints)
+
+def _unity_project(tmp_path: Path) -> Path:
+    p = tmp_path / "unityproj"
+    (p / "ProjectSettings").mkdir(parents=True)
+    (p / "ProjectSettings" / "ProjectVersion.txt").write_text("m_EditorVersion: 6000.3.21f1\n")
+    return p
+
+
+def _hook_rig(tmp_path, monkeypatch, mode="accept_edits"):
+    from gamedevworkstation.features import tool_hints as th
+
+    proj = _unity_project(tmp_path)
+    sh = tmp_path / "unity.sh"
+    sh.write_text("#!/bin/sh\n")
+    monkeypatch.setattr(th, "_unity_sh_for", lambda _p: str(sh))
+    app = AppState(db_path=tmp_path / "hint.db")
+    cc = ccm.ClaudeCode(app)
+    sid = app.store.create(mode=mode, harness="claude_code", folder=str(proj))["id"]
+    th.reset_turn(sid)
+
+    async def approved(*_a, **_k):  # accept_edits still asks for commands; answer instead of waiting forever
+        return {"status": "approved"}
+
+    monkeypatch.setattr(app.approvals, "ask", approved)
+    return cc, sid, proj, sh
+
+
+def test_pre_tool_hook_denies_raw_unity_batchmode_with_the_unity_sh_command(tmp_path, monkeypatch):
+    cc, sid, proj, sh = _hook_rig(tmp_path, monkeypatch)
+    cmd = "/Applications/Unity/Hub/Editor/6000.3.21f1/Unity.app/Contents/MacOS/Unity -batchmode -runTests -projectPath " + str(proj)
+    out = asyncio.run(cc.pre_tool_use(sid, {"tool_name": "Bash", "tool_input": {"command": cmd}}))["hookSpecificOutput"]
+    assert out["permissionDecision"] == "deny" and str(sh) in out["permissionDecisionReason"]
+
+
+def test_pre_tool_hook_adds_a_skill_hint_as_additional_context(tmp_path, monkeypatch):
+    cc, sid, proj, _ = _hook_rig(tmp_path, monkeypatch)
+    out = asyncio.run(cc.pre_tool_use(sid, {"tool_name": "Edit", "tool_input": {
+        "file_path": str(proj / "A.asmdef"), "old_string": "a", "new_string": "b"}}))["hookSpecificOutput"]
+    assert out["permissionDecision"] == "allow" and "compile-fix-loop" in out["additionalContext"]
+    again = asyncio.run(cc.pre_tool_use(sid, {"tool_name": "Edit", "tool_input": {
+        "file_path": str(proj / "A.asmdef"), "old_string": "a", "new_string": "b"}}))["hookSpecificOutput"]
+    assert "additionalContext" not in again  # once per skill per turn
+
+
+def test_pre_tool_hook_leaves_other_commands_alone(tmp_path, monkeypatch):
+    cc, sid, proj, _ = _hook_rig(tmp_path, monkeypatch)
+    out = asyncio.run(cc.pre_tool_use(sid, {"tool_name": "Read", "tool_input": {"file_path": str(proj / "x.txt")}}))
+    assert "additionalContext" not in out["hookSpecificOutput"] and out["hookSpecificOutput"]["permissionDecision"] == "allow"
+    out = asyncio.run(cc.pre_tool_use(sid, {"tool_name": "Bash", "tool_input": {"command": "git status"}}))
+    assert out.get("hookSpecificOutput", {}).get("permissionDecision") != "deny"
+    assert "additionalContext" not in out.get("hookSpecificOutput", {})
+
+
+def test_pre_tool_hook_defer_path_carries_the_hint(tmp_path, monkeypatch):
+    cc, sid, proj, _ = _hook_rig(tmp_path, monkeypatch)
+    from gamedevworkstation.features import harnesses
+
+    async def gate(*a, **k):
+        return harnesses.DEFER
+
+    monkeypatch.setattr(cc, "_gate", lambda _sid: gate)
+    out = asyncio.run(cc.pre_tool_use(sid, {"tool_name": "Edit", "tool_input": {"file_path": str(proj / "B.asmdef")}}))
+    assert out["hookSpecificOutput"].keys() == {"hookEventName", "additionalContext"}
+    assert asyncio.run(cc.pre_tool_use(sid, {"tool_name": "Read", "tool_input": {"file_path": "x"}})) == {}
+
+
 # ------------------------------------------------ prompt improver: routed skills (_route_skills)
 
 def _progressive(rig, **settings):
@@ -2096,15 +2193,15 @@ async def test_route_skills_lru_evicts_the_oldest_when_full(rig):
 
 
 async def test_route_skills_skips_unknown_pinned_loaded_and_not_model_invocable(rig):
-    s = _progressive(rig, loaded_skills=["postmortem"])
-    text = rig.cc._route_skills(s, _outcome("no-such-skill", "claude-handoff", "delegation", "postmortem", "grilling"))
+    s = _progressive(rig, pinned_skills=["fan-out-claude"], loaded_skills=["postmortem"])
+    text = rig.cc._route_skills(s, _outcome("no-such-skill", "claude-handoff", "fan-out-claude", "postmortem", "grilling"))
     assert text.count("<skill name=") == 1 and '<skill name="grilling"' in text
     assert rig.app.store.get(rig.sid)["settings"]["loaded_skills"] == ["postmortem", "grilling"]
 
 
-@pytest.mark.parametrize("names", [[], ["no-such-skill"], ["claude-handoff"], ["delegation"], ["postmortem", "grilling"]])
+@pytest.mark.parametrize("names", [[], ["no-such-skill"], ["claude-handoff"], ["fan-out-claude"], ["postmortem", "grilling"]])
 async def test_route_skills_returns_empty_when_nothing_is_new(rig, names):
-    s = _progressive(rig, loaded_skills=["postmortem", "grilling"])
+    s = _progressive(rig, pinned_skills=["fan-out-claude"], loaded_skills=["postmortem", "grilling"])
     assert rig.cc._route_skills(s, _outcome(*names)) == ""
     assert rig.app.store.get(rig.sid)["settings"]["loaded_skills"] == ["postmortem", "grilling"]
     assert _notices(rig) == []
@@ -2134,3 +2231,76 @@ async def test_routed_skill_text_reaches_the_outbound_prompt_before_the_card(rig
     assert sent.index("</skill>") < sent.index("Task card:")
     assert [m.text() for m in rig.app.store.messages(rig.sid) if m.role == "user"] == ["make a door"]
     assert rig.app.store.get(rig.sid)["settings"]["loaded_skills"] == ["game-designer"]
+
+
+# ------------------------------------------------ tool hints + Unity steering in the PreToolUse hook
+
+def _unity_auto(tmp_path, monkeypatch):
+    folder = tmp_path / "unityproj"
+    (folder / "ProjectSettings").mkdir(parents=True)
+    (folder / "ProjectSettings" / "ProjectVersion.txt").write_text("m_EditorVersion: 6000.3.21f1\n")
+    S = AppState(db_path=tmp_path / "th.db")
+    sid = S.store.create(folder=str(folder), mode="auto", harness="claude_code")["id"]
+    return S, ccm.ClaudeCode(S), sid, folder
+
+
+async def test_hook_denies_raw_unity_batchmode_in_auto_with_unity_sh(tmp_path, monkeypatch):
+    S, cc, sid, folder = _unity_auto(tmp_path, monkeypatch)
+    cmd = f"/Applications/Unity/Hub/Editor/6000.3.21f1/Unity.app/Contents/MacOS/Unity -batchmode -quit -projectPath {folder}"
+    out = (await cc.pre_tool_use(sid, {"tool_name": "Bash", "tool_input": {"command": cmd}}))["hookSpecificOutput"]
+    assert out["permissionDecision"] == "deny" and "unity.sh" in out["permissionDecisionReason"]
+
+
+async def test_hook_hint_on_defer_path_has_context_and_no_decision(tmp_path, monkeypatch):
+    from gamedevworkstation.features import tool_hints
+
+    S, cc, sid, folder = _unity_auto(tmp_path, monkeypatch)
+    hint = {"decision": "allow", "reason": "", "additional_context": "load skill X", "rewrite": None}
+    monkeypatch.setattr(tool_hints, "pre_tool_advice", lambda *a, **k: hint)
+    out = await cc.pre_tool_use(sid, {"tool_name": "Bash", "tool_input": {"command": "curl -s https://example.com"}})
+    assert out == {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": "load skill X"}}
+    out = await cc.pre_tool_use(sid, {"tool_name": "Bash", "tool_input": {"command": "ls"}})  # gate allows outright
+    assert out["hookSpecificOutput"]["permissionDecision"] == "allow"
+    assert out["hookSpecificOutput"]["additionalContext"] == "load skill X"
+
+
+async def test_hook_unchanged_when_tool_hints_raises(tmp_path, monkeypatch):
+    from gamedevworkstation.features import tool_hints
+
+    S, cc, sid, folder = _unity_auto(tmp_path, monkeypatch)
+
+    def boom(*a, **k):
+        raise RuntimeError("hints broke")
+
+    monkeypatch.setattr(tool_hints, "pre_tool_advice", boom)
+    assert await cc.pre_tool_use(sid, {"tool_name": "Bash", "tool_input": {"command": "curl -s https://example.com"}}) == {}
+    out = await cc.pre_tool_use(sid, {"tool_name": "Bash", "tool_input": {"command": "ls"}})
+    assert out == {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}
+
+
+def test_helper_argv_json_schema_only_when_given():
+    sid = "123e4567-e89b-42d3-a456-426614174000"
+    schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+    argv = ccm.helper_argv("claude", session_id=sid, model="m", effort=None, json_schema=schema)
+    assert argv[argv.index("--json-schema") + 1] == '{"type":"object","properties":{"a":{"type":"string"}}}'
+    assert "--json-schema" not in ccm.helper_argv("claude", session_id=sid, model="m", effort=None)
+
+
+async def test_helper_ask_json_schema_applies_to_that_call_only(rig):
+    rig.configure(pi={"text": "ok"})
+    schema = {"type": "object", "properties": {"v": {"type": "string"}}}
+
+    class Imp(FakeImprover):
+        async def improve_cc(self, session, message, helper):
+            await helper.ask("eval", json_schema=schema)
+            await helper.ask("free text")
+            return ImproverOutcome(status="proceeded", context_text="", execution_text="", message_id=message.id)
+
+    imp = Imp()
+    imp.app = rig.app
+    rig.app.extensions["prompt_improver"] = imp
+    await rig.send()
+    starts = _helper_starts(rig.entries())
+    assert len(starts) == 2  # a flag is fixed per process: the free-text call gets a fresh helper without it
+    assert _opt(starts[0]["argv"], "--json-schema") == json.dumps(schema, separators=(",", ":"))
+    assert "--json-schema" not in starts[1]["argv"]

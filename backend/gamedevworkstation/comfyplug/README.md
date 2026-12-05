@@ -38,7 +38,7 @@ python -m comfyplug workflow <workflow.json> --out-dir <dir>
         # any workflow: VALUE is JSON when it parses (7, true, "text"), else a plain string;
         # keeps every image/video/audio/3D output (or only --ext ones)
 
-python -m comfyplug batch <file.json> [name ...] [--force]
+python -m comfyplug batch <file.json> [name ...] [--force] [--queue|--resume|--sequential]
 
 # sound post-processing (postaudio.py; needs numpy + ffmpeg, 16-bit PCM wav)
 python -m comfyplug loop <raw.wav> <out.wav> [--seconds 4] [--crossfade 0.5] [--lufs -22] [--skip 0.3]
@@ -95,6 +95,25 @@ the name filter matches.
 
 The runner skips an item whose output file(s) exist (use `--force` to redo), prints one line per item
 (`<kind> <name> ok|skipped|FAILED ...`), keeps going after a failure, and exits 1 if anything failed.
+
+### Close the laptop: submit-all mode
+
+With ComfyUI on another machine (`COMFY_URL=http://<ip>:8188`) a batch runs in **queue mode** by default (force it
+with `--queue`, or `--sequential` for the old one-item-at-a-time loop; a local server stays sequential):
+every pending item is submitted to the server first, then the Mac only polls `/history` and downloads finished
+outputs. The server works through the whole queue by itself, so a 40-image batch keeps running with the lid shut.
+
+- Progress is saved next to the batch as `<batch>.state.json` (output -> prompt id, status), written atomically,
+  and deleted when everything finished without a failure.
+- To pick up after the Mac slept or the process died, run the same command again (`--resume` is an alias). Finished
+  files are skipped, prompts that finished meanwhile are downloaded, prompts still queued are waited for, and a
+  prompt the server lost (restart) is submitted again.
+- Network errors while polling are retried with backoff (2 s doubling to 60 s) and never fail an item. After 6 h
+  without an answer the run stops with the state kept; rerun to resume. Edited prompts are submitted again.
+- `image`, `sound` (each variant is a prompt) and `model` with `from_image` or `ref_only` are queued. A `model`
+  without `from_image` needs its reference image before the 3D step, so those run one after another at the end.
+- `batch.log` lines are unchanged: `<kind> <name> ok <path>` / `FAILED <reason>` / `skipped (exists)`, plus
+  `queue: ...` progress lines and the final `done:` line. Lines appear as items finish, not in batch order.
 
 From Python: `from comfyplug import generate_image, edit_image, generate_model, generate_sound, generate_variants,
 run_any` (put the folder that contains `comfyplug/` on `sys.path`).

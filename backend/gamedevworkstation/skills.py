@@ -4,8 +4,7 @@ Built-in skills ship in the repo's `skills/` folder; user skills live in the dat
 and override built-ins with the same name.
 
 Skills written for GameDevWorkstation mark themselves with `runtime: gamedevworkstation` in their
-frontmatter (the delegation skill is native by name, since its file stays byte-identical
-to the published version). Every other skill is assumed to come from Claude Code, so
+frontmatter (a skill can also be native by name, see NATIVE_BY_NAME). Every other skill is assumed to come from Claude Code, so
 `skills_prompt` adds one short note mapping Claude Code's tools to GameDevWorkstation's.
 """
 from __future__ import annotations
@@ -25,9 +24,12 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 # Built-in skills shown first in the composer's skill menu (in this order).
-FEATURED_SKILLS = ["graphify", "grilling", "claude-handoff", "game-designer",
-                   "cost-effective-claude-delegation", "delegation-tiers", "high-performance-claude-delegation", "unity-router"]
-NATIVE_BY_NAME = {"delegation", "delegation-tiers"}
+FEATURED_SKILLS = ["graphify", "grilling", "claude-handoff", "game-designer", "fan-out-claude", "unity-router"]
+NATIVE_BY_NAME: set[str] = set()
+# Delegation skills removed in favour of fan-out-claude. Old saved settings may still list them:
+# they are dropped silently (unless a user skill of the same name exists).
+REMOVED_SKILLS = ("delegation", "delegation-tiers", "cost-effective-claude-delegation",
+                  "high-performance-claude-delegation")
 MAX_SKILL_FILE = 200_000
 
 
@@ -360,8 +362,14 @@ def turn_skill_segments(settings: dict, turn: TurnState | None) -> list[str]:
 
 
 def pinned_skill_names(settings: dict) -> list[str]:
-    """Delegation remains a system skill; users can pin and unpin the other protocols."""
-    return list(dict.fromkeys([*settings.get("pinned_skills", []), "delegation"]))
+    """The skills pinned for this session (full text in the system prompt). Nothing is pinned by
+    default; names of removed skills in old saved settings are ignored."""
+    return drop_removed_skills(settings.get("pinned_skills") or [])
+
+
+def drop_removed_skills(names) -> list[str]:
+    """names without duplicates and without removed built-in skills that no longer exist."""
+    return [n for n in dict.fromkeys(names or []) if n not in REMOVED_SKILLS or get_skill(n)]
 
 
 MCP_ONLY_SKILLS = ("unity-mcp-orchestrator",)  # MCP for Unity tool reference: no use off the mcp route
@@ -410,6 +418,24 @@ def index_line(s: dict, limit: int) -> str:
     hints = get_config().skills.get("index_hints", True)
     text = s.get("index_hint") if hints and s.get("index_hint") else s["description"]
     return f"- {s['name']}: {' '.join(text.split())[:limit]}"
+
+
+_TRIGGER_RE = re.compile(r"\b(?:use (?:this )?(?:when|for|if)|trigger(?:s|ed)?(?: (?:when|on|phrases?))?|when to use)\b[:\s]*", re.I)
+
+
+def skill_trigger_text(s: dict) -> str:
+    """Read-only: the part of a skill's description that says when to use it (the text after "Use when" /
+    "Use for" / "Triggers"), else its index-hint, else the whole description. One line, no limit applied."""
+    desc = " ".join((s.get("description") or "").split())
+    m = _TRIGGER_RE.search(desc)
+    if m and m.end() < len(desc):
+        return desc[m.end():]
+    return " ".join((s.get("index_hint") or "").split()) or desc
+
+
+def skill_triggers() -> dict[str, str]:
+    """Read-only: {skill name: trigger text} for every installed skill."""
+    return {s["name"]: skill_trigger_text(s) for s in list_skills()}
 
 
 def skills_index(settings: dict) -> str:

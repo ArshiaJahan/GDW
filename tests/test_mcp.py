@@ -82,11 +82,11 @@ async def test_session_tools_call_and_shared_approval(tmp_path):
 def test_skills_api(env):
     c, s = env
     sk = c.get("/api/skills", headers=H).json()
-    assert any(x["name"] == "delegation" for x in sk["skills"]) and sk["global"] == ["delegation"]
+    assert any(x["name"] == "fan-out-claude" for x in sk["skills"]) and sk["global"] == []
     content = "---\nname: notes\ndescription: Keep tidy notes.\n---\n\n# Notes\nBe brief."
     assert c.put("/api/skills/notes", json={"content": content}, headers=H).json()["name"] == "notes"
     assert c.get("/api/skills/notes", headers=H).json()["content"] == content
     assert c.put("/api/skills/Bad Name", json={"content": "x"}, headers=H).status_code == 400
-    c.post("/api/skills/global", json={"names": ["delegation", "notes"]}, headers=H)
+    c.post("/api/skills/global", json={"names": ["fan-out-claude", "notes"]}, headers=H)
     new = c.post("/api/sessions", json={}, headers=H).json()
-    assert new["settings"]["skills"] == ["delegation", "notes"]
+    assert new["settings"]["skills"] == ["fan-out-claude", "notes"]
