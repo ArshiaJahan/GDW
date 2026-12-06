@@ -205,8 +205,20 @@ class Commands:
         # features/guardrails.env); set by AppState.
         self.extra_env: Any = None
 
-    async def run(self, jid: str, cmd: str, cwd: Path, timeout: int = 120) -> tuple[int, str]:
-        code, text, _ = await self.run_exec(jid, shell_argv(cmd, default_shell()), cwd, timeout, display=cmd)
+    async def run(self, jid: str, cmd: str, cwd: Path, timeout: int = 120, *, launch: Any = None) -> tuple[int, str]:
+        """launch: a features.agent_launch.Launch (sandbox, proxy, trash shims) for agent commands."""
+        if launch is None:
+            code, text, _ = await self.run_exec(jid, shell_argv(cmd, default_shell()), cwd, timeout, display=cmd)
+            return code, text
+        sid = (self.jobs.get(jid) or {}).get("session_id")
+        env = {**os.environ, "TERM": "dumb", "NO_COLOR": "1"}
+        if self.extra_env is not None and sid:
+            try:
+                env.update(self.extra_env(sid))
+            except Exception:  # noqa: BLE001 — decoys are an extra; the command still runs
+                log.warning("extra command environment failed", exc_info=True)
+        argv = launch.wrap(shell_argv(launch.shell_command(cmd), default_shell()))
+        code, text, _ = await self.run_exec(jid, argv, cwd, timeout, env=launch.apply_env(env), display=cmd)
         return code, text
 
     async def run_exec(self, jid: str, argv: list[str], cwd: Path, timeout: float = 120, *,

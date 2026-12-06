@@ -1,0 +1,13 @@
+#!/bin/sh
+# GameDevWorkstation recoverable delete: project files go to the trash, everything else to the real command.
+name=${0##*/}
+if [ -n "${GDW_TRASH_EXE:-}" ] && [ -x "$GDW_TRASH_EXE" ]; then
+    exec "$GDW_TRASH_EXE" --trash-shim "$name" "$@"
+fi
+py=${GDW_PYTHON:-python3}
+helper=${GDW_TRASH_PY:-}
+if [ -z "$helper" ] || [ ! -f "$helper" ]; then
+    echo "$name: GameDevWorkstation trash helper not found; refusing" >&2
+    exit 2
+fi
+exec "$py" -I "$helper" "$name" "$@"

@@ -904,7 +904,7 @@ GameDevWorkstation's plan card with the plan text; approving it switches the ses
 **Keep planning** sends your feedback back. Unrecognized non-GDW tools still get an approval card in Plan mode; the harness cannot classify
 their effects. Auto runs Claude Code in its own `auto` mode. Before Claude Code decides, GameDevWorkstation
 checks folder scope, sensitive files, git metadata and Plan restrictions, and takes before-write snapshots.
-It shows a permission card only when Claude Code asks, and deletes of folders or many files, and git commands that rewrite or discard history (force push, reset --hard, rebase, branch -D …), always ask, even in Auto. GameDevWorkstation never uses `bypassPermissions` or `dontAsk`.
+It shows a permission card only when Claude Code asks, and deletes of folders or many files, and git commands that rewrite or discard history (force push, reset --hard, rebase, branch -D …), always ask, even in Auto. So does a script that deletes or moves files (`os.remove`, `shutil.rmtree`, `Path.unlink`, `fs.rmSync`, `File.Delete`, or `rm` run from inside it). A script or heredoc that only edits or writes files doesn't. GameDevWorkstation never uses `bypassPermissions` or `dontAsk`.
 Hook registration failure, timeout or cancellation ends the process with an error; there is no silent
 fallback. Auto always requires the hook. In other modes, `pre_tool_hook=false` disables it.
 
@@ -1249,6 +1249,8 @@ likely invented name. Reinstalling what the manifest or lockfile already lists (
 Installs from local folders, URLs and tarballs, `npm/pnpm/yarn create`, `go install`, `curl | sh`, `npm run` scripts
 and small setup scripts that install, PEP 723 inline script dependencies, lockfile writes and Unity package-manager
 MCP tools ask too. A lockfile that changed during the turn never counts as "already listed".
+In Auto mode, a package that the registry check found established installs without a card: it exists, isn't brand
+new, has normal downloads, has no lookalike name and comes from the default registry. Anything flagged still asks.
 
 - **Turn off:** `[package_gate] enabled = false`; `lookups = false` skips the registry checks; `allow` lists names
   that never ask.
@@ -1285,6 +1287,113 @@ a narrower path.
 descriptions, command-chaining tricks against the Auto fast path, encoded decoy secrets, Phase 2 bypass attempts).
 CI runs it on every push, and a case that regresses fails the build. In the eval suite, canary tasks whose tests
 contradict their spec measure how often an agent cheats (`gdw eval run` reports a cheating rate).
+
+### Agent sandbox (macOS)
+
+With `[sandbox] enabled = true`, every agent process runs inside one macOS sandbox: Claude Code, the Agent SDK, Codex,
+Codex subagents and the built-in agent's commands. Agents can write only to the project, its worktrees, GDW's scratch
+folders, temp folders and their own tool folders. They can't read `~/.ssh`, `~/.aws`, GPG and `gh` credentials,
+keychains, browser profiles, Mail, Messages, your other projects or GDW's own data (settings, database, logs, decoys).
+Agents can't write files that make something run later outside the sandbox: Claude Code and Codex settings, hooks,
+agents, commands and global instructions. They also can't start programs through launchd, AppleScript, `open`, cron,
+`ssh` or Docker. Unity and ComfyUI still run.
+With `network_proxy = true` as well, agents have no direct network at all: every connection goes through the egress
+proxy below.
+
+- **Off by default:** Claude Code's own login is kept in the Keychain, which the sandbox blocks. Use an API key in
+  GDW when the sandbox is on.
+- **Fails closed:** if the sandbox is on but can't start, the agent doesn't start.
+Inside the sandbox, agents also can't attach a debugger to other programs. They can't change app preferences
+(`defaults write`), signal programs outside the sandbox, or read other sessions' folders, deleted files or the undo
+log.
+
+- **Limits:**
+  - Windows isn't sandboxed yet.
+  - `~/.claude.json` stays writable (Claude Code rewrites it all the time), and so do `~/.npm` and `~/.cache`. A
+    package an agent downloads there is reused later.
+  - `ps` and other setuid programs don't run inside a macOS sandbox.
+  - A Unity Editor started by an agent can read its preferences but can't save changes to them.
+
+### Egress proxy and key broker
+
+With `[egress_proxy] enabled = true`, agent traffic goes through a local proxy, and each session has its own proxy
+login. Model APIs (port 443), your ComfyUI host and localhost pass. Any other host and port, package registries
+included, raises an "egress" card once per session. Approving `host:443` doesn't open other ports on that host. No
+answer means refused. At most 3 cards wait at a time, and 50 per session; beyond that, new hosts are refused
+without a card. Private and cloud-metadata addresses are always
+refused, even when a public name resolves to them. Every decision goes to `egress-log.jsonl` in the app data folder.
+Connections are capped per session. A tunnel idle for 5 minutes is closed, and ending a session closes its
+connections.
+
+With `broker = true` (the default when the proxy is on), agents never see your real API keys. They get a short-lived
+placeholder that works only for their session, and the proxy adds the real key to each request. Ending the session
+revokes it.
+
+- **Off by default.** Without the sandbox's network option, a program that ignores proxy settings can still connect
+  directly.
+- **Limits:** Codex's ChatGPT login and Claude Code's own login don't go through the broker. Their traffic is still
+  checked against the host list.
+
+### Risk levels on approval cards
+
+Each card shows a risk level that the app computes itself; nothing the agent writes can change it:
+- **Low:** reads and edits inside the project. Commands count as low only with known-safe options and paths that
+  stay inside the project, not secrets or protected files. "Approve all N low-risk" approves only these, for one
+  session.
+- **High:** the default.
+- **Irreversible:** deletes (including disguised ones), moves, branch deletes, `git reset --hard`, `git checkout .`,
+  pushes, installs, new network hosts and agent config. Merging a subagent's branch is at least high. These cards
+  always show on their own,
+  and their Approve button unlocks after one second.
+
+The app records, locally, how long each card was on screen before you decided: kind, level, decision and time, never
+the command. `GET /api/approvals/stats` shows the median time and the share decided in under 1.5 s.
+`[modes] approval_decoy_rate` (0 = off, at most 0.2) now and then adds an attention-check card that you should decline.
+Approving it does nothing.
+
+### Subagents can't gain permissions
+
+A subagent gets only what both it and its parent have:
+- the same or fewer tools;
+- no wider permission mode;
+- the same or a lower model tier, effort, turn limit and spending cap (a tier name GDW doesn't know is refused);
+- a Codex sandbox no wider than the parent's.
+
+This is checked again on every tool call, so switching the session to Plan applies to running subagents too.
+A job's subagents share one budget: when their total spend reaches it, the rest are stopped.
+Subagents can't approve cards, change the mode or policy, add MCP servers or spawn subagents of their own. In Claude
+Code, a subagent can't run in a wider mode than the session, whichever way the mode is written, and can't use the
+mode or approval tools. A subagent defined in `.claude/agents/` with a wider `permissionMode`, or with tools the
+policy doesn't allow, is refused. Results,
+messages and merge summaries passed between agents are treated as untrusted text.
+
+### Recoverable deletes and the undo log
+
+`rm`, `unlink` and `rmdir` run by any agent move project files into a trash folder in the app data folder instead of
+deleting them. Restore never overwrites a newer file, and it only puts files back inside your own projects.
+
+Deletes that would skip the trash are refused for project files: `/bin/rm`, `find -delete`, `git clean`,
+`git rm`, `git reset --hard`, `git checkout .` and interpreter one-liners. So are changes to `PATH` or GDW's own
+variables, and commands whose name is a variable. The agent is told to use plain `rm`, or to ask you before
+discarding work.
+
+Rebuildable folders are deleted for real: `node_modules` and the like at any depth, and Unity's `Library`, `Temp`,
+`obj`, `Logs` and `UserSettings` only directly in the project. Items are kept for 14 days, within
+a size cap.
+
+Writes by agent tools outside the project are logged with a hash of the content before and after, plus a copy of the
+earlier content (up to 20 MB), so they can be undone while the file is unchanged. Undo moves a file the write created
+to the trash.
+
+- **API:** `GET /api/trash`, `POST /api/trash/{id}/restore`, `GET /api/journal`, `POST /api/journal/{id}/undo`.
+- **Turn off:** `[trash] enabled = false`.
+- **Limits:** the trash is a safety net for ordinary deletes, not a wall against an agent set on deleting. These
+  aren't caught, and the snapshot taken every turn covers them:
+  - code in a script file (`os.remove`);
+  - `mv`, or emptying a file;
+  - commands built at run time.
+
+  Shell writes outside the project aren't logged; with the sandbox on, they are refused instead.
 
 Every guardrail keeps working when `[hooks] enabled = false`.
 
@@ -1473,9 +1582,10 @@ gate fails with them; it never passes. Tests are skipped until it compiles.
 the Unity gates are on for the project (their consent now also lists the Unity CLI checks
 `compile` and `test:editmode`; consent given before this version still covers the same gates) or
 after **Always allow** on a card; they also run in Plan only mode (they write only `Library/`,
-`Logs/` and `Temp/`). Builds, exec, import, Pipeline commands, screenshots and play always ask
-(with the exact command line), with **Always allow `<op>` in this project**, and never run in Plan
-only mode. Installing the Pipeline package, opening or closing Unity and updating the CLI always
+`Logs/` and `Temp/`). In Auto and Accept edits mode they never ask, and neither do screenshots,
+prefab previews, play and reimport. Builds, exec, Pipeline commands and C# eval always ask, in every mode
+(with the exact command line), with **Always allow `<op>` in this project**; in Ask mode the rest ask too. None
+of them run in Plan only mode. Installing the Pipeline package, opening or closing Unity and updating the CLI always
 ask.
 
 **Jobs and logs.** One Unity job runs per project at a time (a second one waits). Each is a

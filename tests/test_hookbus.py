@@ -24,6 +24,12 @@ from .conftest import untrusted
 from .test_subagents import SmartFake
 
 
+
+def _plain(text: str) -> str:
+    """The text without GDW's untrusted-data wrappers (agent-supplied parts are wrapped)."""
+    import re as _re
+    return _re.sub(r"<untrusted-[0-9a-f]+[^>]*>\n?|\n?</untrusted-[0-9a-f]+>", "", text)
+
 @pytest.fixture
 def app(tmp_path):
     a = AppState(db_path=tmp_path / "h.db")
@@ -273,7 +279,7 @@ async def test_pre_and_post_merge(subapp, repo):
 
     subapp.hooks.register("pre_merge", "scope", hold)
     r = await subapp.tools.run(ctx, "merge_worktree", {"id": sub_id})
-    assert r.is_error and r.text.startswith("Merge held. Blocked by fleet.merge_scope") and not (repo / "new.py").exists()
+    assert r.is_error and _plain(r.text).startswith("Merge held. Blocked by fleet.merge_scope") and not (repo / "new.py").exists()
     subapp.hooks.unregister("pre_merge", "scope")
     subapp.hooks.register("post_merge", "compile",
                           lambda ev: calls.append(("post", ev.unit, ev.extra["changes"])) or HookResult(note="L1: compile ok"))

@@ -407,6 +407,18 @@ class Harnesses:
         profile = app.config.profile_for(s, "anthropic")
         if key := get_key("anthropic", profile):
             env["ANTHROPIC_API_KEY"] = key
+        from . import agent_launch
+        from .claude_cli import find_cli
+
+        # sandbox / egress proxy (+ a placeholder instead of the real key) / trash shims; raises LaunchRefused
+        launch = agent_launch.prepare(app, sid, cwd, providers=("anthropic",), have_keys={"anthropic": bool(key)})
+        env = launch.apply_env(env)
+        sdk_cli: dict[str, Any] = {}
+        if launch.profile is not None:
+            real = find_cli(app.config)
+            if not real:
+                raise agent_launch.LaunchRefused("The agent sandbox needs the claude CLI's path, and it wasn't found.")
+            sdk_cli["cli_path"] = launch.cli_path(real)
         app.usage.check(sid)
         left = app.usage.headroom(sid)
         # No settings files at all (setting_sources=[]): a project's .claude/settings.json can carry
@@ -417,7 +429,7 @@ class Harnesses:
             model=s["model"], cwd=str(cwd), permission_mode=SDK_MODE.get(s["mode"], "default"),
             can_use_tool=can_use_tool, resume=resume, env=env,
             effort=None if effort == "none" else effort, max_budget_usd=None if left is None else max(left, 0.01),
-            setting_sources=[], strict_mcp_config=True, system_prompt=_project_instructions(cwd),
+            setting_sources=[], strict_mcp_config=True, system_prompt=_project_instructions(cwd), **sdk_cli,
             hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[pre_tool_use], timeout=HOOK_TIMEOUT_S,
                                               on_failure="block")]})
         pending_results: list[ToolResultBlock] = []
@@ -547,6 +559,12 @@ class Harnesses:
         profile = app.config.profile_for(s, "openai")
         if key := get_key("openai", profile):
             env["CODEX_API_KEY"] = key
+        from . import agent_launch
+
+        # sandbox / egress proxy (+ a placeholder instead of the real key) / trash shims; raises LaunchRefused
+        launch = agent_launch.prepare(app, sid, _cwd(s), providers=("openai",), have_keys={"openai": bool(key)})
+        env = launch.apply_env(env)
+        args = launch.wrap(args)
         app.usage.check(sid)
         run_id = f"main:{sid}"
         check_effort(effort, approval_token, run_id)

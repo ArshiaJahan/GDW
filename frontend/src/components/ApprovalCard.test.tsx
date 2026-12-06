@@ -23,7 +23,7 @@ describe("generic approval card", () => {
     expect(screen.getByText("Tier: claude.deep · Effort: medium")).toBeTruthy();
     expect(screen.getByText("Check the design before implementation.")).toBeTruthy();
     await act(async () => { fireEvent.click(screen.getByText("Decline")); });
-    expect(post).toHaveBeenCalledWith("/approvals/apr_opus", { decision: "deny" });
+    expect(post).toHaveBeenCalledWith("/approvals/apr_opus", { dwell_ms: expect.any(Number), decision: "deny" });
   });
 
   it("shows subject and markdown, and answers with the chosen button and the note", async () => {
@@ -36,20 +36,20 @@ describe("generic approval card", () => {
     expect(screen.queryByText("Approve")).toBeNull();
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "try later" } });
     await act(async () => { fireEvent.click(screen.getByText("Park")); });
-    expect(post).toHaveBeenCalledWith("/approvals/apr_1", { decision: "deny", choice: "park", note: "try later" });
+    expect(post).toHaveBeenCalledWith("/approvals/apr_1", { dwell_ms: expect.any(Number), decision: "deny", choice: "park", note: "try later" });
   });
 
   it("falls back to Approve / Decline without buttons", async () => {
     render(<ApprovalCard a={{ id: "apr_2", kind: "hook_trust", status: "pending", session_id: "s", payload: { subject: ".gamedevworkstation/hooks.toml", markdown: "x" } }} />);
     expect(screen.getByText("Trust this hook file?")).toBeTruthy();
     await act(async () => { fireEvent.click(screen.getByText("Approve")); });
-    expect(post).toHaveBeenCalledWith("/approvals/apr_2", { decision: "approve", choice: undefined, note: undefined });
+    expect(post).toHaveBeenCalledWith("/approvals/apr_2", { dwell_ms: expect.any(Number), decision: "approve", choice: undefined, note: undefined });
   });
 
   it("keeps the dedicated renderers' answer unchanged", async () => {
     render(<ApprovalCard a={{ id: "apr_3", kind: "command", status: "pending", session_id: "s", payload: { command: "ls", cwd: "/tmp" } }} />);
     await act(async () => { fireEvent.click(screen.getByText("Approve")); });
-    expect(post).toHaveBeenCalledWith("/approvals/apr_3", { decision: "approve" });
+    expect(post).toHaveBeenCalledWith("/approvals/apr_3", { dwell_ms: expect.any(Number), decision: "approve" });
   });
 });
 
@@ -69,7 +69,7 @@ describe("Claude Code question card", () => {
     fireEvent.click(screen.getByRole("radio", { name: /Blue/ }));
     expect(submit().disabled).toBe(false);
     await act(async () => { fireEvent.click(submit()); });
-    expect(post).toHaveBeenCalledWith("/approvals/apr_q", { decision: "approve", choice: "submit", choices: ["o1"], note: "" });
+    expect(post).toHaveBeenCalledWith("/approvals/apr_q", { dwell_ms: expect.any(Number), decision: "approve", choice: "submit", choices: ["o1"], note: "" });
   });
 
   it("enables Submit when Other has text, and Other replaces a single pick", async () => {
@@ -79,7 +79,7 @@ describe("Claude Code question card", () => {
     expect((screen.getByRole("radio", { name: /Red/ }) as HTMLInputElement).checked).toBe(false);
     expect(submit().disabled).toBe(false);
     await act(async () => { fireEvent.click(submit()); });
-    expect(post).toHaveBeenCalledWith("/approvals/apr_q", { decision: "approve", choice: "submit", choices: [], note: "Green" });
+    expect(post).toHaveBeenCalledWith("/approvals/apr_q", { dwell_ms: expect.any(Number), decision: "approve", choice: "submit", choices: [], note: "Green" });
   });
 
   it("Other with no text keeps Submit off; multi-select sends every pick plus Other", async () => {
@@ -90,13 +90,13 @@ describe("Claude Code question card", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: /Blue/ }));
     fireEvent.change(screen.getByLabelText("Other answer"), { target: { value: "Green" } });
     await act(async () => { fireEvent.click(submit()); });
-    expect(post).toHaveBeenCalledWith("/approvals/apr_q", { decision: "approve", choice: "submit", choices: ["o0", "o1"], note: "Green" });
+    expect(post).toHaveBeenCalledWith("/approvals/apr_q", { dwell_ms: expect.any(Number), decision: "approve", choice: "submit", choices: ["o0", "o1"], note: "Green" });
   });
 
   it("Don't answer is always available", async () => {
     render(<ApprovalCard a={card()} />);
     await act(async () => { fireEvent.click(screen.getByText("Don't answer")); });
-    expect(post).toHaveBeenCalledWith("/approvals/apr_q", { decision: "deny", choice: "skip", choices: [], note: "" });
+    expect(post).toHaveBeenCalledWith("/approvals/apr_q", { dwell_ms: expect.any(Number), decision: "deny", choice: "skip", choices: [], note: "" });
   });
 });
 

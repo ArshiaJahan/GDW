@@ -1789,10 +1789,14 @@ class ClaudeCode:
             argv = build_argv(cli, session_id=None if resume else cc_session, resume=resume, model=model, effort=effort,
                               mode=s["mode"], mcp_config=mcp_file, add_dirs=[wt], system_prompt=self._system_prompt(s, cwd),
                               setting_sources=launch_sources[0], strict_mcp=launch_sources[1])
+            from . import agent_launch
+
+            launch = agent_launch.prepare(app, sid, cwd)  # sandbox / egress proxy / trash shims; may refuse
+            argv = launch.wrap(argv)
             proc = await asyncio.create_subprocess_exec(*argv, cwd=str(cwd), stdin=asyncio.subprocess.PIPE,
                                                         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                                                        env={**child_env(), **guardrails.env(  # decoys after the allowlist
-                                                            app, sid, None if s.get("folder") else cwd)},
+                                                        env=launch.apply_env({**child_env(), **guardrails.env(  # decoys after the allowlist
+                                                            app, sid, None if s.get("folder") else cwd)}),
                                                         **NEW_GROUP, limit=2**24)
             CHILDREN.track(proc.pid, "claude_code")
             billing = "api" if (self.probe.cached() or {}).get("bills_api") else "subscription"
@@ -1894,6 +1898,19 @@ class ClaudeCode:
         # (taint) gate and read-only harness files. They run before the tool advice and before any Auto,
         # fast-path or allowlist decision below.
         if why := await self._guard(sid, name, inp):
+            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                           "permissionDecisionReason": why}}
+        from . import subagent_perms  # Claude Code's own subagents: no wider mode, no mode/approval tools
+
+        sess = self.app.store.get(sid) or {}
+        try:
+            cur_policy = self.app.current_tool_policy()
+        except Exception:  # noqa: BLE001 - no policy: definitions with tools are refused (fail closed)
+            cur_policy = None
+        if why := subagent_perms.cc_subagent_refusal(
+                name, inp, session_mode=sess.get("mode", "plan"),
+                from_subagent=bool(data.get("agent_id") or data.get("agentId")),
+                cwd=str(session_cwd(sess)) if sess else None, policy=cur_policy):
             return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                            "permissionDecisionReason": why}}
         if name in DEFERRED_SDK_TOOLS or (self._plan_mode(sid) and is_plan_file(name, inp)):

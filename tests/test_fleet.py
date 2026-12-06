@@ -26,6 +26,12 @@ from .conftest import untrusted
 CS_ERR = "Assets/Game/UI/Hud.cs(1,1): error CS1002: ; expected"
 
 
+
+def _plain(text: str) -> str:
+    """The text without GDW's untrusted-data wrappers (agent-supplied parts are wrapped)."""
+    import re as _re
+    return _re.sub(r"<untrusted-[0-9a-f]+[^>]*>\n?|\n?</untrusted-[0-9a-f]+>", "", text)
+
 class UnitFake(FakeProvider):
     """A fleet unit: writes each `WRITE: <path>` of its task (content `// <unit task tag> <path>`),
     then replies with a HANDOFF. In the task: `NOHANDOFF` ends without the block, `SLOW` takes
@@ -284,7 +290,7 @@ async def test_out_of_scope_merge_diff_holds_the_unit(app, repo):
     assert units_of(app, wid)["hud"]["status"] == "held" and branch_exists(repo, hud["sub_id"])
     # a direct merge_worktree is held by the pre_merge hook too
     r = await app.tools.run(ctx, "merge_worktree", {"id": hud["sub_id"]})
-    assert r.is_error and r.text.startswith("Merge held. Blocked by fleet.merge_scope: hud changed files outside")
+    assert r.is_error and _plain(r.text).startswith("Merge held. Blocked by fleet.merge_scope: hud changed files outside")
     # Merge anyway
     task = asyncio.create_task(app.tools.run(ctx, "merge_wave", {"id": wid}))
     await answer(app, sid, "fleet_scope", "merge")
@@ -339,7 +345,7 @@ async def test_conflict_skip_merges_the_rest_and_close_refuses_unmerged(app, rep
     task = asyncio.create_task(app.tools.run(ctx, "merge_wave", {"id": wid}))
     await answer(app, sid, "fleet_conflict", "skip")
     out = await task
-    assert "hud: merge conflict in Assets/Game/UI/Hud.cs; skipped" in out.text and "Merged mixer." in out.text
+    assert "hud: merge conflict in Assets/Game/UI/Hud.cs; skipped" in _plain(out.text) and "Merged mixer." in out.text
     assert units_of(app, wid)["hud"]["status"] == "skipped" and F.get_fleet(app).wave(wid)["strikes"] == 1
     out = await app.tools.run(ctx, "close_wave", {"id": wid})
     assert out.is_error and "hud (gdw/" in out.text and "mixer" not in out.text.split("\n", 1)[1]

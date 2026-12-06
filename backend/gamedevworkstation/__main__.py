@@ -83,6 +83,10 @@ def _setup_logging() -> None:
 
 
 def main() -> None:
+    if len(sys.argv) > 2 and sys.argv[1] == "--trash-shim":  # the agents' rm/unlink/rmdir shim (frozen app)
+        from .features import trash
+
+        raise SystemExit(trash.main(["trash", *sys.argv[2:]]))
     if len(sys.argv) > 1 and sys.argv[1] == "eval":  # `gdw eval ...`: Eval Forge, no server
         from .features import eval_cli
 

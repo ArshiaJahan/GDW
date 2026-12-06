@@ -102,6 +102,9 @@ On by default in every harness (the built-in agent, Claude Code, the Agent SDK a
   import and every new dependency need your approval; packages that don't exist are refused.
 - **Held-out tests.** Acceptance tests the agent can't see run when it says it's done, and a red-team suite of
   about a thousand attack cases runs in CI on every push.
+- **Containment.** Optional macOS sandbox for every agent, an egress proxy that asks before new hosts, and a key
+  broker so agents never see real API keys. Deletes go to a recoverable trash, and writes outside the project can be
+  undone. Subagents never get more than their parent, and approval cards show a risk level.
 
 Approvals, Plan / Ask / Accept edits / Auto modes, untrusted-content tagging and secret detection sit underneath.
 Limits and switches: [Safety guardrails](docs/GUIDE.md#safety-guardrails).

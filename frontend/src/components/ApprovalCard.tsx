@@ -1,5 +1,5 @@
 import { ShieldAlert } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { post, type ApprovalButton } from "../lib/api";
 import type { Approval } from "../lib/store";
 import { SafeMarkdown } from "./SafeMarkdown";
@@ -27,8 +27,51 @@ const DEDICATED = new Set(["effort", "opus_subagent", "command", "edit", "delete
 /** Small estimates read better as "<$0.01" than "$0.0004". */
 const fmtEstimate = (n: number) => (n > 0 && n < 0.01 ? "<$0.01" : fmtUsd(n));
 
+/** Risk tier the server computed for this card (payload.risk_tier). Missing or unrecognised = "high". */
+export const tierOf = (a: Approval): "low" | "high" | "irreversible" => {
+  const t = a.payload?.risk_tier;
+  return t === "low" || t === "irreversible" ? t : "high";
+};
+
+/** Milliseconds the element has been on screen. null while it is not visible (tab hidden or scrolled away).
+ *  Sent with the decision so the backend can measure rubber-stamping; it carries no card content. */
+export function useDwell() {
+  const ref = useRef<HTMLDivElement>(null);
+  const since = useRef<number | null>(typeof document === "undefined" || document.visibilityState !== "hidden" ? performance.now() : null);
+  useEffect(() => {
+    let inView = true;
+    const sync = () => {
+      const on = inView && document.visibilityState !== "hidden";
+      if (on && since.current == null) since.current = performance.now();
+      if (!on) since.current = null;
+    };
+    document.addEventListener("visibilitychange", sync);
+    let io: IntersectionObserver | undefined;
+    if (typeof IntersectionObserver !== "undefined" && ref.current) {
+      io = new IntersectionObserver((es) => { inView = es[es.length - 1]?.isIntersecting ?? true; sync(); });
+      io.observe(ref.current);
+    }
+    return () => { document.removeEventListener("visibilitychange", sync); io?.disconnect(); };
+  }, []);
+  return { ref, dwell: () => (since.current == null ? undefined : Math.round(performance.now() - since.current)) };
+}
+
+/** Irreversible cards can't be approved for this long after they appear. */
+export const ARM_MS = 1000;
+
+const TIER_CHIP: Record<string, string> = { low: "Low risk", irreversible: "Can't be undone" };
+
 export function ApprovalCard({ a }: { a: Approval }) {
   const [busy, setBusy] = useState(false);
+  const tier = tierOf(a);
+  const [armed, setArmed] = useState(tier !== "irreversible");
+  const [notice, setNotice] = useState("");
+  const { ref, dwell } = useDwell();
+  useEffect(() => {
+    if (tier !== "irreversible") return;
+    const t = setTimeout(() => setArmed(true), ARM_MS);
+    return () => clearTimeout(t);
+  }, [tier]);
   const [note, setNote] = useState("");
   const [picked, setPicked] = useState<string[]>([]);
   const [otherOn, setOtherOn] = useState(false);
@@ -38,10 +81,12 @@ export function ApprovalCard({ a }: { a: Approval }) {
   const decide = async (decision: "approve" | "downgrade" | "deny", choice?: string) => {
     setBusy(true);
     try {
+      if (decision !== "deny" && !armed) return;
       const body = !generic ? { decision }
         : question ? { decision, choice, choices: decision === "deny" ? [] : picked, note: otherOn ? note : "" }
         : { decision, choice, note: p.note ? note : undefined };
-      await post(`/approvals/${a.id}`, body);
+      const res = await post(`/approvals/${a.id}`, { ...body, dwell_ms: dwell() });
+      if (res?.notice) setNotice(String(res.notice));
     } finally {
       setBusy(false);
     }
@@ -49,7 +94,7 @@ export function ApprovalCard({ a }: { a: Approval }) {
   const done = a.status !== "pending";
   const buttons: ApprovalButton[] | null = generic && Array.isArray(p.buttons) && p.buttons.length ? p.buttons : null;
   return (
-    <div className={`my-3 rounded-md border ${done ? "border-line opacity-70" : "border-warn"} surface-raised`} role="group"
+    <div ref={ref} className={`my-3 rounded-md border ${done ? "border-line opacity-70" : "border-warn"} surface-raised`} role="group"
       aria-labelledby={`approval-${a.id}`}>
       <div className="flex items-center gap-2 px-3 py-2 border-b border-line">
         <ShieldAlert size={15} className="text-warn" aria-hidden />
@@ -58,6 +103,7 @@ export function ApprovalCard({ a }: { a: Approval }) {
           {done ? "" : <span className="sr-only">Approval needed: </span>}{KIND_TITLE[a.kind] ?? (generic && p.subject ? p.subject : "Approve?")}
         </span>
         {p.role === "subagent" && <span className="chip">from subagent</span>}
+        {TIER_CHIP[tier] && <span className={`chip ${tier === "irreversible" ? "text-bad" : ""}`}>{TIER_CHIP[tier]}</span>}
         {done && <span className="ml-auto chip">{a.status}</span>}
       </div>
       <div className="px-3 py-2 text-[13px] space-y-1.5">
@@ -200,18 +246,20 @@ export function ApprovalCard({ a }: { a: Approval }) {
           </>
         )}
       </div>
+      {notice && <div className="px-3 py-2 text-[13px] text-muted border-t border-line" role="status">{notice}</div>}
+      {!done && !armed && <div className="px-3 pt-2 text-[12px] text-faint border-t border-line">This can't be undone. Read it first; Approve unlocks in a second.</div>}
       {!done && buttons && (
         <div className="flex flex-wrap gap-2 px-3 py-2 border-t border-line">
           {buttons.filter((b) => !question || !question.options.some((o) => o.id === b.id)).map((b) => (
             <button key={b.id} className={`btn ${b.style === "primary" ? "btn-primary" : b.style === "ghost" ? "btn-ghost" : ""}`}
-              disabled={busy || (question != null && b.decision !== "deny" && !canSubmit(picked, otherOn, note))}
+              disabled={busy || (b.decision !== "deny" && !armed) || (question != null && b.decision !== "deny" && !canSubmit(picked, otherOn, note))}
               onClick={() => decide(b.decision === "deny" ? "deny" : "approve", b.id)}>{b.label}</button>
           ))}
         </div>
       )}
       {!done && !buttons && (
         <div className="flex gap-2 px-3 py-2 border-t border-line">
-          <button className="btn btn-primary" disabled={busy} onClick={() => decide("approve")}>Approve</button>
+          <button className="btn btn-primary" disabled={busy || !armed} onClick={() => decide("approve")}>Approve</button>
           {a.kind === "effort" && <button className="btn" disabled={busy} onClick={() => decide("downgrade")}>Run at high instead</button>}
           <button className="btn btn-ghost" disabled={busy} onClick={() => decide("deny")}>{a.kind === "effort" ? "Cancel" : "Decline"}</button>
         </div>

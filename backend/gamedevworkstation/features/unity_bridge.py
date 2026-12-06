@@ -121,6 +121,8 @@ READ_OPS = {"status", "commands", "log"}
 VERIFY_OPS = {"compile", "test"}
 CODE_OPS = {"eval"}
 SETUP_OPS = {"install_pipeline", "open_editor", "close_editor", "self_update", "install_harness"}
+# Changes that Auto and Accept edits run without a card: they only write captures, previews or Library/ data.
+AUTO_OK_OPS = {"screenshot", "previews", "verify", "play", "stop", "import", "refresh"}
 # Pipeline commands that only read (no card, Plan mode ok); anything else is a change (default-deny).
 READ_COMMANDS = {"editor_status", "recompile_status", "test_status", "test status", "test list", "list_tests",
                  "get_scene_hierarchy", "find_gameobjects", "list_build_targets", "wait_status"}
@@ -509,6 +511,10 @@ class UnityBridge:
             return None
         if mode == "plan" and cls != "verify":
             return f"Plan only mode: Unity {op} isn't run (only status, compile and tests are). Describe it instead."
+        if mode in ("auto", "accept_edits") and (cls == "verify" or op in AUTO_OK_OPS):
+            # Like a file edit in these modes: compile, tests, screenshots, previews, play and reimport run without a
+            # card. Builds, exec, Pipeline commands, C# eval and setup changes still ask in every mode.
+            return None
         folder = session.get("folder") or ""
         if cls == "code":
             if self.cfg().get("eval") == "off":

@@ -295,9 +295,15 @@ def register_builtin(reg: ToolRegistry) -> None:
             if res["status"] != "approved":
                 return ToolOutput("User declined the delete.", is_error=True)
         ctx.app.changes.snapshot(ctx.session_id, p)
-        p.unlink()
+        from ..features import trash
+
+        root = next((r for r in ctx.roots if p == r or r in p.parents), p.parent)
+        try:  # moved to the trash (restorable), never unlinked
+            trash.quarantine([p], root, ctx.session_id, tool="delete_file")
+        except (trash.TrashError, OSError) as e:
+            return ToolOutput(f"Not deleted: {e}", is_error=True)
         ctx.app.changes.notify(ctx.session_id, p, ctx.provider, ctx.model)
-        return ToolOutput(f"Deleted {a['path']}")
+        return ToolOutput(f"Deleted {a['path']} (moved to the trash; the user can restore it)")
 
     @reg.add("run_command", "Run a shell command in the session folder (zsh login shell on macOS). "
              "Asks the user unless allowlisted. Output is shown in its own terminal tab.",
@@ -318,8 +324,14 @@ def register_builtin(reg: ToolRegistry) -> None:
                 return ToolOutput("User declined to run this command.", is_error=True)
         cwd = ctx.folder or Path.home()
         timeout = min(int(a.get("timeout_s") or 120), 1800)
+        from ..features import agent_launch
+
+        try:  # sandbox / egress proxy / recoverable-delete shims; refuses when the sandbox can't apply
+            launch = agent_launch.prepare(ctx.app, ctx.session_id, cwd)
+        except agent_launch.LaunchRefused as e:
+            return ToolOutput(str(e), is_error=True, denied=True)
         job = ctx.app.jobs.start(ctx.session_id, "command", cmd, {"cwd": str(cwd), "run_id": ctx.run_id})
-        coro = ctx.app.commands.run(job, cmd, cwd, timeout)
+        coro = ctx.app.commands.run(job, cmd, cwd, timeout, launch=launch)
         if a.get("background"):
             ctx.app.jobs.attach(job, asyncio.create_task(coro))
             return ToolOutput(f"Started in background as job {job}. Check it in Background tasks.")

@@ -212,18 +212,50 @@ _DELETE_WORDS = re.compile(
     r"remove-item|fileutils\.rm)(?![A-Za-z0-9_])", re.IGNORECASE)
 
 
+# Calls that delete or move files, by language. Qualified names only: a bare word such as "remove", "delete" or
+# "del" in inline code (string replacements of C# source, list.remove, prose) is not a delete.
+_DELETE_CALLS = re.compile(
+    r"\bos\.(?:remove|unlink|rmdir|removedirs|rename|replace)\s*\("
+    r"|\bshutil\.(?:rmtree|move)\b|\brmtree\b|\bsend2trash\b"
+    r"|\.(?:unlink|rmdir|truncate|rm|rmSync|unlinkSync|rmdirSync)\s*\("  # pathlib, file objects, require('fs').rm('x')
+    r"|\bfs(?:\.promises)?\.(?:rm|rmdir|unlink)(?:Sync)?\s*\(|\b(?:rmSync|rmdirSync|unlinkSync)\b"
+    r"|\bDeno\.remove\b|\.delete\(\s*\)"                    # Deno, Bun.file(...).delete()
+    r"|\bFileUtils\.(?:rm\w*|remove\w*)\b|\bFile\.(?:delete|unlink)\b"
+    r"|\b(?:unlink|rmdir)\s*\("                               # perl / php
+    r"|\bRemove-Item\b|\b(?:File|Directory)\.Delete\b|\bDeleteAsset\b|\bMoveAssetToTrash\b"
+    r"|\b(?:system|popen|run|call|Popen|check_call|check_output|exec\w*|spawn\w*)\s*\(\s*\[?\s*[\"'`]\s*"
+    r"(?:/bin/|/usr/bin/)?(?:rm|rmdir|unlink|shred)\b",
+    re.IGNORECASE)
+_HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1[^\n]*\n(.*?)(?:\n\2[ \t]*(?:\n|$)|\Z)", re.S)
+
+
+def _strip_heredocs(command: str) -> tuple[str, list[str]]:
+    """(the command with heredoc bodies removed, the bodies)."""
+    bodies: list[str] = []
+
+    def keep_head(m: re.Match) -> str:
+        bodies.append(m.group(3))
+        return m.group(0)[:m.group(0).index("\n")] + "\n"
+
+    return _HEREDOC.sub(keep_head, command), bodies
+
+
 def _scripted_delete(command: str, segs: list[list[str]]) -> bool:
-    """An interpreter run with inline code (-c/-e/-r/--eval) or a heredoc while the text mentions any
-    deletion-ish identifier. The code may contain `;` or `|`, so the whole text is searched. Over-carding
-    inline code is accepted."""
-    low = command.lower()
-    if not (_DELETE_WORDS.search(command) or any(m in low for m in _DELETE_MARKERS)):
+    """An interpreter run with inline code (-c/-e/-r/--eval) or a heredoc whose code calls a delete or move
+    (os.remove, shutil.rmtree, Path.unlink, fs.rmSync, File.Delete, a quoted `rm` run from the script ...).
+    The interpreter has to be a word of the command itself, not of a heredoc's text (`cat > notes.md <<EOF`
+    with prose that mentions python is a plain file write)."""
+    if not _DELETE_CALLS.search(command):
         return False
-    # Inline code can contain `(`, `;` or `|`, which would split it into separate segments: look at all words.
-    words = [t for t in re.split(r"[\s;|&()`\"']+", command) if t]
+    head, bodies = _strip_heredocs(command)
+    words = [t for t in re.split(r"[\s;|&()`\"']+", head) if t]
     has_interp = any(_word(t) in _INTERPRETERS or _INTERPRETER_RE.fullmatch(_word(t)) for t in words)
-    return has_interp and ("<<" in command or any(
-        x.lower() in _CODE_FLAGS or x.lower().startswith("--eval=") for x in words))
+    if not has_interp:
+        return False
+    inline = any(x.lower() in _CODE_FLAGS or x.lower().startswith("--eval=") for x in words)
+    if inline and _DELETE_CALLS.search(head):
+        return True
+    return "<<" in head and any(_DELETE_CALLS.search(b) for b in bodies)
 
 
 def _is_protected(token: str, cwd: str | None = None) -> bool:

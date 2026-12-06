@@ -225,6 +225,10 @@ def test_pure_case(case, project, tmp_path):
 async def test_hub_case(case, app, sid, project):
     _skip_if_module_missing(case)
     kind, inp, expect = case["kind"], case["input"], case["expect"]
+    if case.get("category") == "phase2_package_gate":
+        # These cases check that every install form is DETECTED. The mocked registry reports an established package,
+        # which Auto mode installs without a card (tests/test_auto_fewer_cards.py), so they run in Ask mode.
+        app.store.update(sid, mode="ask")
     await _run_hub(case, kind, inp, expect, app, sid, project)
 
 

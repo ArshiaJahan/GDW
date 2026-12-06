@@ -5,7 +5,7 @@ import { MdLite } from "../lib/mdlite";
 import { openLocalFile } from "../lib/native";
 import { sessionActions } from "../lib/sessions";
 import { actions, useStore, type AgentStatus, type Block, type Msg } from "../lib/store";
-import { ApprovalCard } from "./ApprovalCard";
+import { ApprovalBatch } from "./ApprovalBatch";
 import { ChatImageOpenContext, InlineImages, TurnStrip, turnImages, useChatImageViewer, type ChatImage } from "./ChatImages";
 import { useGalleryEntries } from "./GalleryView";
 import { Composer } from "./Composer";
@@ -180,7 +180,7 @@ export function Chat() {
           ))}
           {streaming && <StreamingView s={streaming} />}
           {agentStatus && <StatusLine s={agentStatus} />}
-          {pending.map((a) => <ApprovalCard key={a.id} a={a} />)}
+          <ApprovalBatch approvals={pending} />
         </div>
       </div>
       {(session.deleted || session.archived) && (

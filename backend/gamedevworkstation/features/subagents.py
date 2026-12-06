@@ -34,7 +34,8 @@ from ..core.types import ABOVE_HIGH, ChatRequest, Message, TextBlock, ToolSpec, 
 from ..providers.base import (BACKOFF_MAX_S, BACKOFF_START_S, MAX_RATE_RETRIES, ProviderError, backoff_wait,
                               compute_cost)
 from ..usage import BudgetExceeded, UsageScope
-from . import guardrails, routing_policy, worktrees
+from . import guardrails, routing_policy, subagent_perms, worktrees
+from .subagent_perms import WRITE_TOOLS
 from .tracing import bind as bind_span
 from .hookbus import HookEvent, result_notes, run_post_tool, run_pre_tool
 
@@ -47,7 +48,6 @@ class PolicyGrantError(ValueError):
 
 
 READ_ONLY_TOOLS = ["read_file", "list_dir", "search"]
-WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "run_command"}
 
 
 def cli_sandbox(granted) -> str:
@@ -105,6 +105,7 @@ class Subagent:
     usage_scope: UsageScope | None = None  # captured when the unit was queued; every attempt and fallback uses it
     run_cap: float | None = None  # a caller's own per-run spend cap (Eval Forge batches), on top of the configured one
     span: "Span | None" = None  # the invoke_agent span of the current job, closed exactly once
+    parent_id: str = ""  # the spawning unit when nested; "" = spawned by the main agent (caps come from the parent, live)
 
     def card(self) -> dict:
         return {"id": self.id, "name": self.name, "provider": self.provider, "tier": self.tier, "model": self.model,
@@ -175,6 +176,7 @@ class SubagentManager:
 
         self.pools = {"api": _Pool(lim("claude_codex", 4)), "codex_cli": _Pool(lim("codex_cli", 2))}
         self.subs: dict[str, Subagent] = {}
+        self._budget_stopped: set[tuple[str, float]] = set()  # (session, turn start) whose job hit job_budget_usd
 
     # ----------------------------------------------------------- memory / rehydrate
 
@@ -206,6 +208,7 @@ class SubagentManager:
                 status=c.get("status") or "done", result=d.get("result") or "", error=c.get("error"),
                 started=c.get("started") or time.time(), ended=c.get("ended"), turns=c.get("turns") or 0,
                 max_turns=int(d.get("max_turns") or 30), recorded=True, history_on_disk=True,
+                parent_id=str(d.get("parent_id") or ""),
                 usage=Usage(input_tokens=tk.get("input", 0), output_tokens=tk.get("output", 0),
                             reasoning_tokens=tk.get("reasoning", 0), cost_usd=c.get("cost_usd") or 0.0))
         except (OSError, ValueError, KeyError, TypeError):
@@ -232,6 +235,7 @@ class SubagentManager:
 
     async def spawn(self, ctx: ToolContext, a: dict[str, Any]) -> Subagent:
         cfg = self.app.config
+        parent = subagent_perms.resolve_parent(self, ctx)  # only the main agent (or a unit of this session) spawns
         tier = a.get("tier") or ("codex.standard" if a.get("provider") == "codex" else "claude.fast")
         want = a.get("provider")
         effort = a.get("effort") or cfg.delegation.get("default_subagent_effort", "low")
@@ -241,7 +245,14 @@ class SubagentManager:
             route = routing_policy.select(cfg, job_type=job_type, effort=effort, instructions=a["instructions"],
                                           provider=routing_policy.FAMILY.get(want, want) if want else None)
             tier = route.tier
-        model = cfg.resolve(tier)
+        if not isinstance(tier, str):
+            raise ValueError("tier must be a string.")
+        model = cfg.resolve_known(tier)  # only a known tier or a configured model id ever becomes a model / `-m`
+        if tier not in cfg.tiers:
+            mc = cfg.models.get(tier)
+            if mc is None or not (mc.input or mc.output):
+                raise ValueError(f"Model '{tier}' has no price configured, so spend caps couldn't apply. "
+                                 "Use a tier or a priced model.")
         provider = cfg.model(model).provider
         if want and {"claude": "anthropic", "codex": "openai"}.get(want, want) != provider:
             raise ValueError(f"tier {tier} is a {provider} model but provider={want}")
@@ -250,6 +261,11 @@ class SubagentManager:
         # Spend limits apply to every route, Codex CLI included.
         usage_scope = self.app.usage.capture_scope(ctx.session_id, run_id=sub_id)
         self.app.usage.check(ctx.session_id, scope=usage_scope)
+        # A unit never exceeds its parent: mode, tier, effort, spend cap and turns (SpawnRefused is a ValueError).
+        run_cap, max_turns = subagent_perms.check_ceiling(
+            parent, tier=tier, effort=effort, requested_mode=a.get("mode") or a.get("permission_mode"),
+            run_cap=float(a["run_cap_usd"]) if a.get("run_cap_usd") else None,
+            max_turns=min(int(a.get("max_turns") or cfg.delegation.get("subagent_max_turns", 30)), 100))
         budget = float(cfg.delegation.get("job_budget_usd") or 0)
         if budget:
             since = self.app.turn_started.get(ctx.session_id, 0)
@@ -271,6 +287,7 @@ class SubagentManager:
         tools = list(a.get("tools") or READ_ONLY_TOOLS)
         requested_tools = bool(a.get("tools"))
         granted = self.app.current_tool_policy().filter_names("subagent", tools, job_type=job_type)
+        granted, _ = subagent_perms.intersect_tools(self.app, parent, ctx.session, granted)  # ∩ what the parent has
         removed = [t for t in tools if t not in granted]
         if removed and requested_tools and not granted:
             raise PolicyGrantError(f"The tool policy grants none of the requested tools to {job_type} units.")
@@ -292,9 +309,8 @@ class SubagentManager:
         sub = Subagent(id=sub_id, session_id=ctx.session_id, name=a.get("name") or sub_id, provider=provider,
                        tier=tier, model=model, effort=effort, instructions=a["instructions"], tools=tools,
                        job_type=job_type, approval_token=token, route=route, not_granted=removed,
-                       escalation_step=int(a.get("escalation_step") or 0),
-                       run_cap=float(a["run_cap_usd"]) if a.get("run_cap_usd") else None,
-                       max_turns=min(int(a.get("max_turns") or cfg.delegation.get("subagent_max_turns", 30)), 100),
+                       escalation_step=int(a.get("escalation_step") or 0), run_cap=run_cap, max_turns=max_turns,
+                       parent_id="" if parent.is_main else parent.id,
                        profile=cfg.profile_for(ctx.session, provider))
         if a.get("worktree") or is_cli:
             # Created in _run once a pool slot is won (a queued unit shouldn't hold a checkout); the path is fixed.
@@ -302,7 +318,7 @@ class SubagentManager:
             sub.worktree_plan = self.app.worktrees_root(ctx.session_id) / sub_id
         if is_cli and not self.app.approvals.allowlisted("codex_cli", str(sub.worktree_plan)):
             res = await self.app.approvals.ask(ctx.session_id, "command", {
-                "subject": f"Codex CLI: {sub.name}", "command": f"codex exec (sandbox: {cli_sandbox(sub.tools)}) — {sub.name}",
+                "subject": f"Codex CLI: {sub.name}", "command": f"codex exec (sandbox: {subagent_perms.codex_sandbox(self.app, parent, ctx.session, sub.tools)}) — {sub.name}",
                 "cwd": str(sub.worktree_plan), "role": "main"})
             if res["status"] != "approved":
                 raise PermissionError("User declined the Codex CLI run.")
@@ -437,6 +453,37 @@ class SubagentManager:
     def _check_caps(self, sub: Subagent) -> None:
         """Session, daily, run and task caps for the unit's captured scope; raises BudgetExceeded."""
         self.app.usage.check(sub.session_id, run_id=sub.id, run_cap=self._cap(sub), scope=sub.usage_scope)
+        self._enforce_job_budget(sub)
+
+    def _enforce_job_budget(self, sub: Subagent) -> None:
+        """job_budget_usd is enforced while units run: once the job's spend (this turn, non-subscription) reaches it,
+        every other queued or running unit of the session is stopped (as stop_subagent does), further spawns are
+        refused by spawn()'s own check, and a notice is logged and published. Raises BudgetExceeded for `sub`."""
+        cfg = self.app.config
+        budget = float(cfg.delegation.get("job_budget_usd") or 0)
+        if not budget:
+            return
+        since = self.app.turn_started.get(sub.session_id, 0)
+        r = self.app.db.one("SELECT COALESCE(SUM(cost_usd),0) c FROM usage_records WHERE session_id=? AND ts>=? "
+                            "AND billing != 'subscription'", [sub.session_id, since])
+        spent = float(r["c"])
+        if spent < budget:
+            return
+        msg = (f"Job budget reached: ${spent:.4f} spent of job_budget_usd ${budget:.2f}. Running and queued units "
+               "were stopped and no more can start this turn; ask the user before continuing.")
+        key = (sub.session_id, since)
+        if key not in self._budget_stopped:
+            self._budget_stopped.add(key)
+            for other in list(self.subs.values()):
+                if other.session_id == sub.session_id and other.id != sub.id and other.status in ("queued", "running"):
+                    self.app.jobs.log(other.job_id, msg + "\n")
+                    asyncio.get_running_loop().create_task(self.stop(other.id))
+            try:
+                self.app.bus.publish("subagent.job_budget", {"session_id": sub.session_id, "spent": spent,
+                                                             "budget": budget, "message": msg}, sub.session_id)
+            except Exception:  # noqa: BLE001
+                pass
+        raise BudgetExceeded(msg)
 
     async def _escalate(self, sub: Subagent, reason: str) -> bool:
         """Switch an auto unit to its next stronger candidate. False when it has none left or no routing.
@@ -452,7 +499,7 @@ class SubagentManager:
         tin, _ = routing_policy.estimate_tokens(sub.instructions, chars)
         tier = routing_policy.next_tier(cfg, route, sub.tier, effort=sub.effort, tokens_in=tin,
                                         bigger_context=reason == "context_overflow")
-        if tier is None:
+        if tier is None or not subagent_perms.escalation_allowed(self, sub, tier):
             return False
         model = cfg.resolve(tier)
         if self._is_opus(tier, model) and not self._is_opus(sub.tier, sub.model):
@@ -550,6 +597,8 @@ class SubagentManager:
         # pre_tool / post_tool hooks (unit = this subagent) only for tools it was granted; anything
         # else gets the registry's usual refusal below.
         granted = name in sub.tools or bool(getattr(self.app.tools.tools.get(name), "always", False))
+        if name in sub.tools and (why := subagent_perms.live_refusal(self.app, self, sub, ctx.session, name)):
+            return ToolOutput(why, is_error=True, denied=True)  # the parent's grant and Plan only mode apply live
         if granted and (blocked := await run_pre_tool(self.app, ctx, name, args, unit=sub.id)) is not None:
             return ToolOutput(blocked.block_text(), is_error=True)
         if self.app.mcp and self.app.mcp.owns(name) and name in sub.tools:
@@ -594,13 +643,24 @@ class SubagentManager:
         # The grant is recomputed against the policy as it is now (a change while queued applies, including the
         # malformed-policy fallback); only a full write grant gets workspace-write.
         granted = app.current_tool_policy().filter_names("subagent", sub.tools, job_type=sub.job_type)
-        sandbox = "read-only" if session.get("mode") == "plan" else cli_sandbox(granted)
+        parent = subagent_perms.parent_of(self, sub, session.get("mode", "plan"))
+        granted, _ = subagent_perms.intersect_tools(app, parent, session, granted)
+        sandbox = subagent_perms.codex_sandbox(app, parent, session, granted)
+        if sandbox not in subagent_perms.SANDBOXES:
+            raise RuntimeError(f"refusing Codex sandbox {sandbox!r}")
         cmd = ["codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", sandbox,
                "-m", sub.model, "-c", f'model_reasoning_effort="{effort}"', "-C", str(sub.worktree), "-"]
         env = dict(os.environ)
         env.update(guardrails.env(app, sub.session_id))  # decoy secrets + kill-switch session marker
         if key := get_key("openai", sub.profile):
             env["CODEX_API_KEY"] = key  # only on this process; never logged
+        from . import agent_launch
+
+        # sandbox / egress proxy (+ a placeholder instead of the real key) / trash shims; raises LaunchRefused
+        launch = agent_launch.prepare(app, sub.session_id, Path(sub.worktree), providers=("openai",),
+                                      have_keys={"openai": bool(key)})
+        env = launch.apply_env(env)
+        cmd = launch.wrap(cmd)
         self._check_caps(sub)
         check_effort(effort, sub.approval_token, sub.id)
         proc = await asyncio.create_subprocess_exec(*cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -690,7 +750,7 @@ class SubagentManager:
         d.mkdir(exist_ok=True)
         (d / f"{sub.id}.json").write_text(json.dumps({
             "card": sub.card(), "result": sub.result, "session_id": sub.session_id, "tools": sub.tools,
-            "instructions": sub.instructions, "max_turns": sub.max_turns,
+            "instructions": sub.instructions, "max_turns": sub.max_turns, "parent_id": sub.parent_id,
             "history": [m.model_dump() for m in sub.history]}, default=str), encoding="utf-8")
 
     def compact_result(self, sub: Subagent) -> str:
@@ -737,8 +797,24 @@ class SubagentManager:
 def _register_tools(app: "AppState", mgr: SubagentManager) -> None:
     reg = app.tools
 
+    def main_agent_only(fn):
+        """The subagent-control tools (spawn, message, stop, merge, effort approval...) are the main agent's alone.
+        The registry's main_only flag already hides them from other roles; this refuses them again at the handler."""
+        async def guarded(ctx: ToolContext, a: dict) -> ToolOutput:
+            if ctx.role != "main":
+                return ToolOutput("Only the main agent can use this tool.", is_error=True, denied=True)
+            return await fn(ctx, a)
+
+        return guarded
+
     def add(name: str, desc: str, schema: dict, fn) -> None:
-        reg.register(Tool(ToolSpec(name=name, description=desc, input_schema=schema), fn, main_only=True))
+        reg.register(Tool(ToolSpec(name=name, description=desc, input_schema=schema), main_agent_only(fn),
+                          main_only=True))
+
+    def own(ctx: ToolContext, sub_id: str) -> "Subagent | None":
+        """A subagent of this session only (one session's agent can't act on another's units)."""
+        s = mgr.get(sub_id)
+        return s if s is not None and s.session_id == ctx.session_id else None
 
     async def spawn(ctx: ToolContext, a: dict) -> ToolOutput:
         try:
@@ -818,6 +894,8 @@ def _register_tools(app: "AppState", mgr: SubagentManager) -> None:
             return ToolOutput("That subagent's transcript is missing, so it can't be resumed.", is_error=True)
         usage_scope = app.usage.capture_scope(ctx.session_id, run_id=sub.id)
         sub.profile = app.config.profile_for(ctx.session, sub.provider)  # a rehydrated sub doesn't know it
+        sub.tools, _ = subagent_perms.intersect_tools(  # a resumed unit gets only what its parent has now
+            app, subagent_perms.parent_of(mgr, sub, ctx.mode), ctx.session, sub.tools)
         sub.history.append(Message.user(a["message"]))
         sub.status, sub.result, sub.error, sub.recorded, sub.ended = "queued", "", None, False, None
         sub.escalations = 0  # the follow-up is a new job with its own escalation allowance
@@ -833,6 +911,8 @@ def _register_tools(app: "AppState", mgr: SubagentManager) -> None:
         obj({"id": {"type": "string"}, "message": {"type": "string"}}, ["id", "message"]), message)
 
     async def stop(ctx: ToolContext, a: dict) -> ToolOutput:
+        if own(ctx, a["id"]) is None:
+            return ToolOutput("Unknown subagent id.", is_error=True)
         ok = await mgr.stop(a["id"])
         return ToolOutput("Stopped." if ok else "It wasn't running.")
 
@@ -863,7 +943,7 @@ def _register_tools(app: "AppState", mgr: SubagentManager) -> None:
              "est_extra_time": {"type": "string"}}, ["subagent_plan", "effort", "reason", "est_cost"]), approval)
 
     async def merge(ctx: ToolContext, a: dict) -> ToolOutput:
-        sub = mgr.get(a["id"])
+        sub = own(ctx, a["id"])
         if not sub or not sub.worktree or not ctx.folder:
             return ToolOutput("No worktree for that subagent.", is_error=True)
         if sub.status in ("queued", "running"):
@@ -876,12 +956,15 @@ def _register_tools(app: "AppState", mgr: SubagentManager) -> None:
             res = await hooks.fire(HookEvent("pre_merge", ctx, turn=hooks.turn(ctx.session_id), unit=sub.id,
                                              extra=info), stop_on_block=True)
             if held := next((x for x in res if x.action == "block"), None):
-                return ToolOutput(f"Merge held. {held.block_text()} The branch {info['branch']} is kept.",
-                                  is_error=True)
+                # The hook's text can quote the child's file names and diffs: data, not instructions.
+                return ToolOutput(f"Merge held. {subagent_perms.untrusted_text(held.block_text(), f'merge:{sub.name}')} "
+                                  f"The branch {info['branch']} is kept.", is_error=True)
         r = await worktrees.merge(ctx.folder, app.worktrees_root(ctx.session_id), sub.id, a.get("message"))
         app.bus.publish("file.changed", {"path": str(ctx.folder), "merge": sub.id}, ctx.session_id)
         if r["merged"]:
-            text = f"Merged {sub.name}." + (f"\n{r.get('stat', '')}" if r.get("changes") else " (no changes)")
+            # The diff stat carries the child's file names: wrap it as untrusted data.
+            text = f"Merged {sub.name}." + (f"\n{subagent_perms.untrusted_text(r.get('stat', '') or '', f'merge:{sub.name}')}"
+                                           if r.get("changes") else " (no changes)")
             if hooks.has("post_merge"):  # e.g. the project compile check; its findings follow the result
                 res = await hooks.fire(HookEvent("post_merge", ctx, turn=hooks.turn(ctx.session_id), unit=sub.id,
                                                  extra={**info, "stat": r.get("stat", "") or "",
@@ -889,7 +972,7 @@ def _register_tools(app: "AppState", mgr: SubagentManager) -> None:
                 if notes := result_notes(res):
                     text += "\n\n" + "\n".join(notes)
             return ToolOutput(text)
-        return ToolOutput(f"Merge conflicts in: {', '.join(r['conflicts'])}. Merge aborted; the branch "
+        return ToolOutput(f"Merge conflicts in: {subagent_perms.untrusted_text(', '.join(r['conflicts']), f'merge:{sub.name}')}. Merge aborted; the branch "
                           f"{worktrees.branch_name(sub.id)} is kept. Resolve with a codex.fast unit or yourself.",
                           is_error=True)
 
@@ -897,7 +980,7 @@ def _register_tools(app: "AppState", mgr: SubagentManager) -> None:
         obj({"id": {"type": "string"}, "message": {"type": "string"}}, ["id"]), merge)
 
     async def record(ctx: ToolContext, a: dict) -> ToolOutput:
-        if mgr.get(a["id"]) is None:
+        if own(ctx, a["id"]) is None:
             return ToolOutput("Unknown subagent id.", is_error=True)
         mgr.set_success(a["id"], bool(a["success"]))
         return ToolOutput("Recorded.")

@@ -45,6 +45,7 @@ log = logging.getLogger("gdw.package_gate")
 
 KIND = "package_install"
 REFUSE = "package_refuse"
+CLEAN = "package_clean"  # every new package checked and established: Auto mode skips the card
 DEFAULTS: dict[str, Any] = {
     "enabled": True,
     "lookups": True,        # ask the registries (existence, age, downloads); off = ask without a risk summary
@@ -1752,12 +1753,15 @@ async def _pre_tool_reason(c: dict[str, Any], sid: str, name: str, inp: dict, cw
             return (REFUSE, "Refused: " + " ".join(refusals) + " A package name that doesn't exist is usually one the "
                     "model invented (\"slopsquatting\"): anyone can register it later with malware inside. Check "
                     "the spelling, or ask the user which package they mean.")
+        clean = bool(new) and not notes and not tips and all(d.source == "registry" for d in new.values()) and all(
+            ("a well-known package" in ln or ("exists on" in ln and "RISK" not in ln and "first published" in ln
+                                               and "downloads/week" in ln)) for ln in lines)
         head = f"{len(new)} new dependenc{'y' if len(new) == 1 else 'ies'} would be added" if new else \
             "This may add dependencies"
         text = [head + ":"] + lines + [f"- {n}." for n in notes] + [f"Tip: {t}" for t in tips]
         if cmds:
             text.append("Command: " + cmds[0][:300])
-        return (KIND, "\n".join(text))
+        return (CLEAN if clean else KIND, "\n".join(text))
     except Exception:
         log.warning("package_gate: check failed", exc_info=True)
         return (KIND, "The package gate couldn't check this tool call, so it asks to be safe.")
@@ -1771,6 +1775,15 @@ async def gate(app: Any, sid: str, name: str, inp: dict | None, cwd: Path | str 
     kind, reason = res
     if kind == REFUSE:
         return reason
+    if kind == CLEAN:
+        # Every new package was looked up and is established (exists, not brand new, normal downloads, no lookalike,
+        # default registry): Auto mode installs it without a card, the other modes still ask.
+        try:
+            mode = (app.store.get(sid) or {}).get("mode")
+        except Exception:  # noqa: BLE001
+            mode = None
+        if mode == "auto":
+            return None
     try:
         r = await app.approvals.ask(sid, KIND, {"subject": name, "reason": reason})
     except Exception:  # noqa: BLE001 - fail closed

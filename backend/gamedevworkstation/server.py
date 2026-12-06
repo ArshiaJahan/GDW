@@ -3,6 +3,7 @@ UI needs the session token (Authorization: Bearer <token>, or ?token=<token>).""
 from __future__ import annotations
 
 import asyncio
+import logging
 import hmac
 import json
 import mimetypes
@@ -130,11 +131,18 @@ def create_app(token: str, state: AppState | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         app_state.on_startup()
+        from .features import agent_launch
+
+        try:
+            await agent_launch.start(app_state)  # egress proxy (when on), trash retention
+        except Exception:  # noqa: BLE001 — agents then refuse to start if the sandbox needs the proxy
+            logging.getLogger(__name__).warning("agent launch start failed", exc_info=True)
         for hook in list(app_state.extensions.values()):
             start = getattr(hook, "astart", None)
             if start:
                 await start()
         yield
+        await agent_launch.stop(app_state)
         await app_state.shutdown()
 
     app = FastAPI(title="GameDevWorkstation", lifespan=lifespan)
@@ -470,17 +478,76 @@ def create_app(token: str, state: AppState | None = None) -> FastAPI:
     async def list_approvals(session_id: str | None = None) -> list[dict]:
         return S.approvals.pending(session_id)
 
+    def _dwell(body: dict) -> int | None:
+        v = body.get("dwell_ms")
+        return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v < 86_400_000 else None
+
+    @api.post("/approvals/batch")  # before /approvals/{aid}
+    async def resolve_approvals_batch(body: dict = Body(...)) -> dict:
+        return S.approvals.resolve_batch(body.get("session_id"), body.get("ids") or [], dwell_ms=_dwell(body))
+
+    @api.get("/approvals/stats")
+    async def approval_decision_stats() -> dict:
+        from .features import approval_stats
+
+        return approval_stats.stats()
+
     @api.post("/approvals/{aid}")
     async def resolve_approval(aid: str, body: dict = Body(...)) -> dict:
         try:
             res = S.approvals.resolve(aid, body["decision"], choice=body.get("choice"), note=body.get("note"),
-                                      choices=body.get("choices"))
+                                      choices=body.get("choices"), dwell_ms=_dwell(body))
         except KeyError:
             raise HTTPException(404) from None
         except ValueError as e:  # a choice that isn't one of the card's buttons
             raise HTTPException(400, str(e)) from None
         res.pop("token", None)  # the token goes to the waiting agent, not the browser
         return res
+
+    # ------------------------------------------------------------ trash / journal
+
+    @api.get("/trash")
+    async def trash_items(project: str | None = None) -> list[dict]:
+        from .features import trash
+
+        return trash.list_items(project)
+
+    @api.post("/trash/{item_id}/restore")
+    async def trash_restore(item_id: str, body: dict | None = Body(None)) -> dict:
+        from .features import trash
+
+        mode = (body or {}).get("on_conflict", "refuse")
+        if mode not in ("refuse", "rename"):
+            raise HTTPException(400, "on_conflict must be refuse or rename")
+        rows = S.db.all("SELECT id, folder FROM sessions WHERE folder IS NOT NULL AND folder != ''") or []
+        roots = [r["folder"] for r in rows] + [str(S.worktrees_root(r["id"])) for r in rows]
+        try:
+            return trash.restore(item_id, on_conflict=mode, allowed_roots=roots)
+        except KeyError:
+            raise HTTPException(404) from None
+        except (ValueError, FileExistsError) as e:
+            raise HTTPException(409, str(e)) from None
+
+    @api.get("/journal")
+    async def journal_entries(session_id: str | None = None) -> list[dict]:
+        from .features import trash
+
+        return trash.list_entries(session_id)
+
+    @api.post("/journal/{entry_id}/undo")
+    async def journal_undo(entry_id: str, body: dict | None = Body(None)) -> dict:
+        from .features import trash
+
+        try:
+            import tempfile
+
+            # Journal entries are writes outside a project; only ever put content back under home or temp.
+            roots = [str(Path.home()), tempfile.gettempdir(), "/private/tmp"]
+            return trash.undo(entry_id, force=bool((body or {}).get("force")), allowed_roots=roots)
+        except KeyError:
+            raise HTTPException(404) from None
+        except (ValueError, FileExistsError) as e:
+            raise HTTPException(409, str(e)) from None
 
     # ------------------------------------------------------------------- jobs
 

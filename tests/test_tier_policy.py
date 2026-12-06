@@ -62,7 +62,7 @@ async def test_opus_subagent_asks_first_and_decline_is_actionable(app, tier, mod
     try:
         card = await asyncio.wait_for(pending_card(), 2)
         assert card["kind"] == "opus_subagent"
-        assert card["payload"] == {"subject": "Opus subagent: review", "name": "review", "tier": tier,
+        assert {k: v for k, v in card["payload"].items() if k != "risk_tier"} == {"subject": "Opus subagent: review", "name": "review", "tier": tier,
                                    "model": app.config.resolve(tier), "effort": "medium", "instructions": brief[:600]}
         assert not app.claude.calls
         assert not app.extensions["subagents"].subs

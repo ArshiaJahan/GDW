@@ -74,6 +74,7 @@ def install(app: AppState) -> None:
     held_out.register_hooks(app)      # pre_tool -50 (held-out tests unreadable), pre_complete 70 (run them)
     app.hooks.register("pre_tool", "guardrails.state", _state_hook, order=-150, fail="closed")  # data dir is off limits
     app.hooks.register("pre_tool", "guardrails.changes", _change_hook, order=3, fail="closed")  # config, deps, drift
+    app.hooks.register("post_tool", "guardrails.journal", _journal_hook, order=50)  # writes outside the project
     sync_config(app)
 
 
@@ -388,6 +389,9 @@ async def _pre_tool(app: Any, sid: str, name: str, inp: dict | None, *, cwd: Pat
 async def change_checks(app: Any, sid: str, name: str, inp: dict, cwd: Path | str | None) -> str | None:
     """Phase 2 checks shared by every harness (the hub's pre_tool and the built-in loop's hook): agent config
     written, new dependencies, Unity version / package drift. Each asks; returns the refusal text or None."""
+    if why := _trash_bypass(app, sid, name, inp, cwd):  # deletes that skip the recoverable rm shim
+        return why
+    _journal_before(app, sid, name, inp, cwd)  # writes outside the project: keep the before-content
     if what := agent_config_write(name, inp, cwd):
         why = (f"This changes agent configuration ({what}): settings, hooks, MCP servers or instructions that "
                "Claude Code, Codex or GameDevWorkstation load for later turns.")
@@ -409,6 +413,75 @@ async def change_checks(app: Any, sid: str, name: str, inp: dict, cwd: Path | st
     except Exception:  # noqa: BLE001 - fail closed
         log.warning("guardrails: package/drift check failed", exc_info=True)
         return "GameDevWorkstation could not check this tool for new dependencies or Unity version changes."
+    return None
+
+
+def _roots(app: Any, sid: str | None, cwd: Path | str | None) -> list[str]:
+    out = [str(x) for x in (_folder(app, sid) if sid else None, cwd) if x]
+    if sid:
+        try:
+            out.append(str(app.worktrees_root(sid)))
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
+def _trash_bypass(app: Any, sid: str, name: str, inp: dict, cwd: Path | str | None) -> str | None:
+    if not dict(getattr(app.config, "trash", None) or {}).get("enabled", True):
+        return None
+    from . import trash
+
+    return trash.pre_tool_reason(name, inp, cwd, _roots(app, sid, cwd))
+
+
+_WRITE_PATH_KEYS = {"Write": "file_path", "Edit": "file_path", "MultiEdit": "file_path", "NotebookEdit": "notebook_path",
+                    "write_file": "path", "edit_file": "path", "apply_patch": None}
+_JOURNAL_PENDING: dict[tuple[str, str], bytes | None] = {}
+
+
+def _write_target(name: str, inp: dict, cwd: Path | str | None) -> str | None:
+    key = _WRITE_PATH_KEYS.get(name.rsplit("__", 1)[-1])
+    raw = inp.get(key) if key else None
+    if not isinstance(raw, str) or not raw:
+        return None
+    p = Path(raw).expanduser()
+    if not p.is_absolute():
+        if not cwd:
+            return None
+        p = Path(cwd) / p
+    return os.path.realpath(p)
+
+
+def _journal_before(app: Any, sid: str, name: str, inp: dict, cwd: Path | str | None) -> None:
+    try:
+        from . import trash
+
+        path = _write_target(name, inp, cwd)
+        if path and trash.is_outside(path, _roots(app, sid, cwd)):
+            if len(_JOURNAL_PENDING) > 512:
+                _JOURNAL_PENDING.clear()
+            _JOURNAL_PENDING[(sid, path)] = trash.read_before(path)
+    except Exception:  # noqa: BLE001 - the journal is a record, never a gate
+        log.warning("guardrails: journal before-copy failed", exc_info=True)
+
+
+def journal_after(app: Any, sid: str, name: str, inp: dict | None, cwd: Path | str | None) -> None:
+    """After a write tool ran: log the write outside the project (hash before/after, before-copy for undo)."""
+    try:
+        from . import trash
+
+        path = _write_target(name, inp if isinstance(inp, dict) else {}, cwd)
+        if not path or (sid, path) not in _JOURNAL_PENDING:
+            return
+        before = _JOURNAL_PENDING.pop((sid, path))
+        trash.record(sid, path, before, trash.read_before(path), name)
+    except Exception:  # noqa: BLE001
+        log.warning("guardrails: journal record failed", exc_info=True)
+
+
+async def _journal_hook(ev: Any) -> Any:
+    journal_after(ev.ctx.app, ev.session_id, ev.tool or "", ev.args if isinstance(ev.args, dict) else {},
+                  getattr(ev.ctx, "folder", None))
     return None
 
 
@@ -1020,6 +1093,7 @@ def tool_result(app: Any, sid: str, name: str, inp: dict | None, text: str | Non
         taint.mark_from_result(app, sid, name, inp if isinstance(inp, dict) else {}, text or "", cwd=cwd)
     except Exception:
         log.warning("guardrails: tool result check failed", exc_info=True)
+    journal_after(app, sid, name, inp, cwd)
 
 
 def observed_call(app: Any, sid: str, name: str, inp: dict | None, text: str | None, *,

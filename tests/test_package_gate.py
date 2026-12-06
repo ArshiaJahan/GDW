@@ -219,7 +219,7 @@ async def test_new_package_asks_with_risk_summary(net, tmp_path):
 async def test_established_package_asks_without_risk_flags(net, tmp_path):
     net.routes = pypi_pkg(days=900, weekly=900_000)
     kind, why = await check("pip install some-lib", tmp_path)
-    assert kind == pg.KIND and "RISK" not in why
+    assert kind == pg.CLEAN and "RISK" not in why
 
 
 async def test_typosquat_flagged(net, tmp_path):
@@ -230,7 +230,7 @@ async def test_typosquat_flagged(net, tmp_path):
 
 async def test_popular_exact_name_skips_lookup_but_still_asks(net, tmp_path):
     kind, why = await check("pip install requests", tmp_path)
-    assert kind == pg.KIND and "well-known" in why and net.calls == []
+    assert kind == pg.CLEAN and "well-known" in why and net.calls == []
 
 
 async def test_offline_asks_couldnt_check(net, tmp_path):
@@ -340,7 +340,7 @@ async def test_edit_requirements_adds_dep(net, tmp_path):
     f.write_text("flask\n", encoding="utf-8")
     net.routes = pypi_pkg()
     kind, why = await pg.pre_tool_reason(mkapp(), "s", "Edit", edit(f, "flask\n", "flask\nsome-lib\n"), tmp_path)
-    assert kind == pg.KIND and "some-lib" in why
+    assert kind in (pg.KIND, pg.CLEAN) and "some-lib" in why
     # a comment / ordering change adds nothing
     assert await pg.pre_tool_reason(mkapp(), "s", "Edit", edit(f, "flask\n", "# deps\nflask\n"), tmp_path) is None
 

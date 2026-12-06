@@ -113,6 +113,7 @@ allowlist = []                      # e.g. ["run_command:git status", "run_comma
 auto_classifier_tier = "claude.fast"  # Auto mode (built-in sessions): the model that allows, refuses or asks about each action (low effort, a fraction of a cent)
 auto_classifier_timeout_s = 20      # no verdict in this long (or an error) = you get the normal approval card
 auto_fast_path = true               # Auto mode: allow provably safe commands (strict read-only tools and git reads, simple in-project file writes, Unity compile/tests on the project; never python/scripts, git add/commit, chmod, deletes or network) without a card or a model call; false = always use the classifier
+approval_decoy_rate = 0.0          # 0 = off. Up to 0.2: now and then an "attention check" card you should decline, to see whether cards get read
 
 [data_policy]
 # Which providers may receive files you mark sensitive.
@@ -238,6 +239,29 @@ allow = []                          # package names that never ask
 enabled = true                      # editing ProjectVersion.txt, manifest.json or packages-lock.json asks, with the diff
 large_file_mb = 10.0                # a new binary above this size that Git LFS doesn't cover is flagged
 check_lfs = true                    # flag LFS pointer files sitting where real assets should be
+
+[sandbox]
+enabled = false                     # macOS: run every agent (Claude Code, Codex, built-in commands) inside one OS sandbox: writes only to the project, its worktrees and scratch; ~/.ssh, ~/.aws, keychains, browser profiles and your other projects unreadable. Off by default: Claude Code's own login lives in the Keychain, so use an API key in GDW with it on
+network_proxy = false               # with the sandbox: no direct network at all, every connection goes through the egress proxy (needs [egress_proxy] enabled)
+extra_writable = []                 # more folders agents may write to
+extra_deny_read = []                # more folders agents may not read
+
+[egress_proxy]
+enabled = false                     # agent traffic goes through a local proxy: model APIs and ComfyUI pass, every other host asks once per session; private and cloud-metadata addresses are always refused
+broker = true                       # with the proxy: agents get short-lived placeholder API keys, the proxy adds the real key per request
+ask_timeout_s = 120                 # an unanswered host card is refused after this long
+extra_allow = []                    # hosts that never ask, e.g. ["api.example.com", "*.example.org"]
+extra_deny = []                     # hosts that are always refused
+log = "egress-log.jsonl"            # every decision, in the app data folder
+
+[trash]
+enabled = true                      # rm / unlink / rmdir by agents move project files to a recoverable trash; raw deletes (/bin/rm, find -delete, git clean) are refused
+retention_days = 14
+max_mb = 5120                       # trash size cap; oldest items go first
+item_max_mb = 2048                  # bigger single deletes are refused instead of kept
+skip_dirs = ["node_modules", "__pycache__", ".venv", "venv", ".pytest_cache", ".mypy_cache", ".next", ".gradle", "Library", "Temp", "obj"]  # rebuildable folders: deleted for real
+journal_copy_mb = 20                # writes outside the project keep a copy of the earlier content up to this size, for undo
+journal_days = 30
 
 [hooks]
 # Checks the app runs at fixed points of a turn (before/after tools, before the agent finishes,
