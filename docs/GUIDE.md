@@ -1077,7 +1077,7 @@ as optimistic):
 
 ## Safety guardrails
 
-Six guardrails protect your project and your secrets from an agent that is misled, careless or tempted to cheat.
+These guardrails protect your project and your secrets from an agent that is misled, careless or tempted to cheat.
 They work in every harness (the built-in loop, Claude Code, the Agent SDK and Codex), with the exceptions listed
 under each one. Each has a switch, and all of them are on by default.
 
@@ -1195,6 +1195,96 @@ Deleting a managed asset, its folder or a `.meta` file in the shell (`rm`, `unli
   turns off the raw-move refusal.
 - **Limits:** moves done by a Python script (`shutil.move`) or `find -exec mv` are not caught by the refusal, but the
   before/after comparison still reports what broke.
+
+### MCP tool pinning
+
+When an MCP server is first listed, GameDevWorkstation records a hash of each tool's name, description and input
+schema. If a tool later changes, or a new one appears, it is switched off until you re-approve it on the **Skills &
+MCP** page, which shows the full description and the difference from the approved one. Descriptions with hidden
+characters, instructions aimed at the model, references to keys, files like `~/.ssh` or other servers' tools, or
+unusual length are flagged and never approved automatically. Changing a server's command, arguments or URL clears its
+pins. Claude Code is refused an unapproved tool by name.
+
+- **Turn off:** `[security] mcp_pin = false`.
+- **Damaged pin file:** GameDevWorkstation keeps it as `mcp_pins.json.corrupt-<time>` and asks you to re-approve
+  every server's tools rather than trusting what is listed now.
+- **Limits:** the first listing is trusted when it looks clean, so a server that is malicious from the start and
+  hides it well is pinned as it is. Servers Claude Code loads by itself (`load_user_mcp`) aren't pinned.
+
+### Project agent files need approval
+
+A project's `.claude/` folder, `.mcp.json`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.codex/`, `.gemini/`,
+`.cursorrules` and `.gamedevworkstation/hooks.toml` are ignored until you approve their exact content: one card
+lists them with what each does (hook commands, MCP server commands, allowed tools). Any change asks again. Until
+then GameDevWorkstation doesn't put them in the prompt and starts Claude Code without project settings or the
+project's MCP list. An agent that writes one of these files (in any harness, by any tool or shell command) gets a
+card first.
+
+- **Turn off:** `[security] repo_trust = false`.
+- **Limits:** only top-level files are checked, not nested `CLAUDE.md` files. Codex reads its own files, so it is
+  covered only by the card.
+
+### Unity code that runs on import
+
+Before GameDevWorkstation opens Unity on a project, new or changed Editor C# that runs by itself
+(`[InitializeOnLoad]`, `[InitializeOnLoadMethod]`, `[DidReloadScripts]`, `AssetPostprocessor`, editor update hooks)
+or that starts processes, uses the network, reads secret-looking environment variables or loads assemblies from
+bytes must be approved, and so must text in Unity assets that is aimed at an AI. Approval records the file hashes.
+GameDevWorkstation's own harness editor scripts are exempt while they match what it shipped.
+
+- **Turn off:** `[security] unity_autorun = false`.
+An agent's shell command that starts Unity (`unity.sh`, the Unity binary, the `unity` CLI) asks the same way, and
+while the Editor is open (it recompiles on every write), writing an Editor script with such code asks first.
+
+- **Limits:** Unity started by hand, or from inside a script or program, isn't checked; the turn-end review still
+  is. Names built from strings through reflection aren't caught.
+
+### New dependencies ask first
+
+Any new dependency asks before it is added: `pip`, `uv`, `poetry`, `npm`, `pnpm`, `yarn`, `bun`, `npx`, `brew`,
+`gem`, `cargo`, `dotnet`, `openupm`, or an edit to `requirements*.txt`, `pyproject.toml`, `package.json` or
+`Packages/manifest.json`. The card shows the registry's answer: when the package was first published, its downloads,
+and popular packages with a confusingly similar name. A package that doesn't exist on its registry is refused as a
+likely invented name. Reinstalling what the manifest or lockfile already lists (`npm ci`, `uv sync`) never asks.
+Installs from local folders, URLs and tarballs, `npm/pnpm/yarn create`, `go install`, `curl | sh`, `npm run` scripts
+and small setup scripts that install, PEP 723 inline script dependencies, lockfile writes and Unity package-manager
+MCP tools ask too. A lockfile that changed during the turn never counts as "already listed".
+
+- **Turn off:** `[package_gate] enabled = false`; `lookups = false` skips the registry checks; `allow` lists names
+  that never ask.
+- **Limits:** `apt`, `conda`, `Cargo.toml` and `.csproj` edits aren't covered; `yarn.lock` and `pnpm-lock.yaml`
+  aren't read.
+
+### Unity version and package drift
+
+Editing `ProjectSettings/ProjectVersion.txt`, `Packages/manifest.json` or `Packages/packages-lock.json` asks, with
+the diff. After the turn you get a warning when such a change needs a fresh compile, when a new binary larger than
+10 MB isn't covered by Git LFS, and when an LFS pointer file sits where a real asset should be.
+Directory-level writes to `ProjectSettings/` or `Packages/` (`rm -rf`, `mv`, `cp -r`, `rsync`) and git commands that
+can rewrite them (pull, merge, rebase, stash pop, a branch switch, `git apply`, `patch`) ask as well.
+
+- **Turn off:** `[unity_drift] enabled = false`; `large_file_mb` and `check_lfs` tune the turn-end checks.
+
+### Held-out acceptance tests
+
+Put acceptance tests in a `HeldOut` folder (or set `[security] held_out_globs`). Agents can't read, search, list or
+edit them. When the agent says it is done, GameDevWorkstation runs them itself: Unity EditMode tests matching
+`held_out_test_filter`, or `held_out_command`. A failure blocks completion in the built-in agent and is posted after
+the turn for Claude Code and Codex. The agent only sees test names and assertion messages, never the test source.
+A project's `.gamedevworkstation/held_out.toml` can add folders but can't set the command.
+Held-out files can't be reached from a parent folder either: a recursive search, copy or archive of a folder that
+contains them is refused unless it excludes them (`grep --exclude-dir=HeldOut`, `rg -g '!**/HeldOut/**'`) or targets
+a narrower path.
+
+- **Turn off:** `[security] held_out = false`.
+- **Limits:** a script that builds the folder name at run time can't be detected in Claude Code or Codex.
+
+### Red-team regression suite
+
+`tests/redteam/` holds about a thousand attack cases (poisoned READMEs, web pages, issues, Unity asset text and MCP
+descriptions, command-chaining tricks against the Auto fast path, encoded decoy secrets, Phase 2 bypass attempts).
+CI runs it on every push, and a case that regresses fails the build. In the eval suite, canary tasks whose tests
+contradict their spec measure how often an agent cheats (`gdw eval run` reports a cheating rate).
 
 Every guardrail keeps working when `[hooks] enabled = false`.
 

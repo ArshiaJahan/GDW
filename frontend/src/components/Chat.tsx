@@ -357,7 +357,7 @@ function Notice({ m }: { m: Msg }) {
   // Safety guardrails (features/guardrails.py): a touched decoy and a refused turn are red; weakened tests, broken
   // Unity references, a reported test and untrusted content are warnings with a longer, formatted text.
   const danger = kind === "tripwire" || kind === "blocked";
-  const guard = danger || ["tests_weakened", "unity_refs", "suspect_test", "taint", "no_snapshot", "codex_limits"].includes(kind);
+  const guard = danger || ["tests_weakened", "unity_refs", "suspect_test", "taint", "no_snapshot", "codex_limits", "held_out", "unity_drift", "repo_trust", "unity_autorun"].includes(kind);
   const quiet = kind === "codex_limits"; // informational, grey
   const findings: string[] = Array.isArray(m.meta.findings) ? (m.meta.findings as unknown[]).map((f) => typeof f === "string" ? f : String((f as { message?: string; path?: string })?.message ?? (f as { path?: string })?.path ?? "")) : [];
   const [tripped, setTripped] = useState(false);

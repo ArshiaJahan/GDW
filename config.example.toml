@@ -197,6 +197,15 @@ taint_trust_unity_servers = true    # the built-in "unity" MCP server (and [unit
 test_guard = true                   # after each turn, flag weakened tests (dropped asserts, skips, deleted tests, test-only branches)
 harness_protect = "refuse"          # golden screenshots, replays, held-out tests, CI config: "refuse" | "ask"
 harness_protect_globs = []          # extra read-only globs for the agent, added to the built-in ones
+mcp_pin = true                      # pin MCP tool definitions; a new or changed tool is off until you re-approve it
+mcp_pin_max_description = 3000      # MCP tool descriptions longer than this are flagged for review
+repo_trust = true                   # a project's agent files (.claude/, .mcp.json, CLAUDE.md, AGENTS.md ...) load only once approved
+unity_autorun = true                # Editor code that runs on import (InitializeOnLoad, AssetPostprocessor ...) needs approval before Unity opens
+held_out = true                     # held-out acceptance tests: agents can't see them; GDW runs them when the agent says it's done
+held_out_globs = ["**/HeldOut/**", "**/Tests/HeldOut/**"]
+held_out_test_filter = "HeldOut"    # Unity EditMode test filter for the held-out run
+held_out_command = ""               # a shell command that runs them instead of Unity (e.g. "pytest --tb=no -rf heldout")
+held_out_timeout_s = 900
 
 [turn_snapshots]
 enabled = true                      # copy the project folder before every agent turn so a turn can be rewound
@@ -215,6 +224,19 @@ env_decoys = true                   # fake GDW_* credential variables in agent p
 [unity_refs]
 enabled = true                      # compare Unity .meta / GUID references before and after each turn
 notify = true
+
+[package_gate]
+enabled = true                      # every new dependency (pip, npm, UPM, brew ...) asks first; packages that don't exist are refused
+lookups = true                      # check the registry: does it exist, how old is it, how many downloads
+timeout_s = 4.0
+young_days = 30                     # first published fewer than this many days ago is flagged
+low_downloads = 1000                # fewer weekly downloads than this is flagged
+allow = []                          # package names that never ask
+
+[unity_drift]
+enabled = true                      # editing ProjectVersion.txt, manifest.json or packages-lock.json asks, with the diff
+large_file_mb = 10.0                # a new binary above this size that Git LFS doesn't cover is flagged
+check_lfs = true                    # flag LFS pointer files sitting where real assets should be
 
 [hooks]
 # Checks the app runs at fixed points of a turn (before/after tools, before the agent finishes,

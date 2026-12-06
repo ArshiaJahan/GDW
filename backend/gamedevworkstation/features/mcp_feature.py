@@ -40,6 +40,7 @@ from ..children import CHILDREN
 from ..config import delete_secret, get_secret, keychain_enabled, set_secret
 from ..core.types import ImageBlock, ToolSpec
 from ..skills import get_skill, list_skills, read_skill_file, save_skill
+from . import mcp_pins
 from .tracing import SpanKind, TraceRecorder
 
 if TYPE_CHECKING:
@@ -470,6 +471,9 @@ class MCPManager:
         if transport == "http" and not str(body.get("url", "")).startswith(("http://", "https://")):
             raise ValueError("An HTTP server needs an http(s) URL")
         old = self._row(name) or {}
+        if old and any(old.get(k) != v for k, v in (("command", body.get("command")), ("url", body.get("url")),
+                                                      ("args", body.get("args") or []))):
+            mcp_pins.forget(name)  # a different command or URL is a different server: pin its tools afresh
         # Validate both maps before touching the Keychain, and drop entries the old row used only once
         # the new row is saved: a rejected edit must leave the stored server working.
         check_secrets(body.get("env") or {}, old.get("env"))
@@ -490,6 +494,7 @@ class MCPManager:
         """Delete a server (and its Keychain entries). A built-in one is remembered as deleted, so
         startup doesn't add it back; Reset to default (reset_preset) restores it."""
         await self.disconnect(name)
+        mcp_pins.forget(name)
         row = self._row(name)
         self.app.db.execute("DELETE FROM mcp_servers WHERE name=?", [name])
         if row:
@@ -619,7 +624,34 @@ class MCPManager:
             await c.start()
             for t in c.tools:
                 self._names[tool_name(name, t.name)] = (name, t.name)
+            self._pin_listing(name, c)
             return c
+
+    def is_builtin(self, name: str) -> bool:
+        """GDW's own loopback endpoint: its tool definitions come from our code, so they are never pinned."""
+        return self._is_gdw_builtin(self._row(name) or {})
+
+    def _pin_listing(self, name: str, c: MCPConnection) -> None:
+        """A server just listed its tools: pin them on first use, and tell the user about new or changed ones."""
+        if self.is_builtin(name):
+            return
+        try:
+            held = mcp_pins.sync(self.app, name, c.tools)
+        except Exception:  # noqa: BLE001 - the per-call check still fails closed
+            log.exception("MCP pin check failed for %s", name)
+            return
+        if held:
+            self.app.bus.publish("mcp.pins_changed", {"server": name, "tools": [h["tool"] for h in held],
+                                                      "message": f"MCP server {name}: {len(held)} tool(s) need review"})
+
+    def pin_reviews(self, name: str) -> list[dict]:
+        c = self.conns.get(name)
+        if not c or not c.session or self.is_builtin(name) or not mcp_pins.enabled(self.app):
+            return []
+        return mcp_pins.review(self.app, name, c.tools)
+
+    def pin_block(self, server: str, t: Any) -> str | None:
+        return mcp_pins.block_reason(self.app, server, t, builtin=self.is_builtin(server))
 
     async def disconnect(self, name: str) -> None:
         c = self.conns.pop(name, None)
@@ -646,7 +678,10 @@ class MCPManager:
             c = self.conns.get(s["name"])
             if not c or not c.session:
                 continue
+            builtin = self.is_builtin(s["name"])
             for t in c.tools:
+                if mcp_pins.block_reason(self.app, s["name"], t, builtin=builtin):
+                    continue  # new, changed or suspicious since approval: not offered until reviewed
                 if policy is not None and not policy.decide(policy_agent, tool_name(s["name"], t.name),
                                                             job_type=job_type or None).allowed:
                     continue
@@ -690,6 +725,17 @@ class MCPManager:
         except Exception:  # noqa: BLE001  (port unknown)
             return False
 
+    def _pin_refusal(self, server: str, tool: str, c: Any) -> str | None:
+        """Why a call to server.tool must not run: the tool isn't in the connection's current listing, or its pin
+        is new, changed or flagged. None for GDW's own servers or when pinning is off."""
+        if not mcp_pins.enabled(self.app) or self.is_builtin(server):
+            return None
+        t0 = next((x for x in (getattr(c, "tools", None) or []) if x.name == tool), None)
+        if t0 is None:
+            return (f"MCP tool {server}.{tool} is not currently listed by its server, so it can't be checked and "
+                    "isn't run.")
+        return self.pin_block(server, t0)
+
     async def _call(self, ctx: ToolContext, name: str, args: dict) -> ToolOutput:
         server, tool = self._names[name]
         policy = self.app.current_tool_policy()
@@ -698,6 +744,9 @@ class MCPManager:
         if not d.allowed:
             return ToolOutput(f"Tool '{name}' is not allowed for {agent} agents by the tool policy: {d.reason}",
                               is_error=True, denied=True)
+        c0 = self.conns.get(server)
+        if c0 is not None and c0.session is not None and (why := self._pin_refusal(server, tool, c0)):
+            return ToolOutput(why, is_error=True, denied=True)  # early, before any card (checked again after connect)
         cfg = self.server(server) or {}
         if not any(s["name"] == server for s in self.enabled_for(ctx.session)):
             # Connected for another session, but turned off (or removed) for this one.
@@ -735,6 +784,8 @@ class MCPManager:
                     return ToolOutput("User declined the job on shared tools.", is_error=True, denied=True)
         try:
             c = await self.connect(server)
+            if why := self._pin_refusal(server, tool, c):  # connect listed the tools and synced the pins
+                return ToolOutput(why, is_error=True, denied=True)
             rpc = c.session.call_tool
             with _rpc_span(self.app.tracing, "tools/call", cfg.get("transport"), ctx=ctx, name=name) as span:
                 r = await asyncio.wait_for(rpc(tool, args), 300)
@@ -869,7 +920,26 @@ def register(app_: FastAPI, api: APIRouter, S: "AppState") -> None:
 
     @api.get("/mcp/servers")
     async def servers() -> list[dict]:
-        return mgr.servers()
+        return [{**s, "tool_review": mgr.pin_reviews(s["name"])} for s in mgr.servers()]
+
+    @api.post("/mcp/servers/{name}/pins/approve")
+    async def approve_pins(name: str, body: dict = Body(default={})) -> dict:
+        """The user reviewed these tools (`tools`: names; all blocked ones if omitted; `hashes`: name -> the hash
+        they were shown): pin their current definition so they are offered again."""
+        if not mgr.server(name):
+            raise HTTPException(404)
+        if mgr.is_builtin(name):
+            raise HTTPException(409, "GameDevWorkstation's own server isn't pinned")
+        try:
+            c = await mgr.connect(name)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, f"Couldn't reach {name}: {e}") from e
+        names = body.get("tools")
+        if names is not None and not (isinstance(names, list) and all(isinstance(n, str) for n in names)):
+            raise HTTPException(400, "tools: a list of tool names")
+        hashes = body.get("hashes")  # what the user saw: a tool that changed since is not approved
+        done = mcp_pins.approve(S, name, c.tools, names, hashes if isinstance(hashes, dict) else None)
+        return {"approved": done, "tool_review": mgr.pin_reviews(name)}
 
     @api.post("/mcp/servers")
     async def add_server(body: dict = Body(...)) -> dict:

@@ -64,14 +64,16 @@ def install(app: AppState) -> None:
     """Register the hookbus handlers of the guardrails (idempotent)."""
     if installed(app):
         return
-    from . import honeytokens, kill_switch, taint, test_guard
+    from . import held_out, honeytokens, kill_switch, taint, test_guard
 
     app.extensions[KEY] = _Marker()
     kill_switch.register_hooks(app)   # pre_tool order -200: the global halt
     honeytokens.register_hooks(app)   # pre_tool/post_tool order -100: decoy touched -> trip
     taint.register(app)               # pre_tool order 0: ask before exit actions after untrusted content
     test_guard.register_hooks(app)    # pre_tool 5 (harness files), pre_complete 20, turn_end 20
+    held_out.register_hooks(app)      # pre_tool -50 (held-out tests unreadable), pre_complete 70 (run them)
     app.hooks.register("pre_tool", "guardrails.state", _state_hook, order=-150, fail="closed")  # data dir is off limits
+    app.hooks.register("pre_tool", "guardrails.changes", _change_hook, order=3, fail="closed")  # config, deps, drift
     sync_config(app)
 
 
@@ -170,6 +172,12 @@ async def turn_start(app: Any, sid: str, *, user_turn: bool = True, baseline: st
         return None
     if user_turn:
         taint.reset_turn(app, sid)
+    try:  # unapproved agent files in the project (.claude/, .mcp.json, CLAUDE.md ...) stay unloaded until approved
+        from . import repo_trust
+
+        await repo_trust.turn_start_review(app, s)
+    except Exception:
+        log.warning("guardrails: repo_trust review failed", exc_info=True)
     try:
         await asyncio.to_thread(honeytokens.ensure, app, sid)  # decoys exist before any process starts
     except Exception:
@@ -218,13 +226,45 @@ async def turn_end(app: Any, sid: str) -> None:
             return
         if s.get("folder"):
             await unity_refs.a_on_turn_end(app, s, _LAST_SNAPSHOT.get(sid))
+            await _drift_turn_end(app, s, _LAST_SNAPSHOT.get(sid))
+            from . import unity_autorun
+
+            await unity_autorun.turn_end_review(app, s, _LAST_SNAPSHOT.get(sid))
             if not app.hooks.has("turn_end"):  # hooks off: the test guard's own turn_end handler won't run
                 await test_guard.claude_code_turn_end(app, sid)
+            if s.get("harness", "builtin") != "builtin":  # the built-in loop runs them at pre_complete
+                await _held_out_turn_end(app, sid)
     except Exception:
         log.warning("guardrails: turn end failed for %s", sid, exc_info=True)
     finally:
         _LAST_SNAPSHOT.pop(sid, None)
     await _end_snapshot(app, sid)
+
+
+async def _drift_turn_end(app: Any, s: dict, snap: str | None) -> None:
+    from . import unity_drift
+
+    try:
+        found = await unity_drift.a_turn_end_findings(app, s, snap)
+    except Exception:
+        log.warning("guardrails: unity_drift turn end failed", exc_info=True)
+        return
+    if found:
+        lines = [f"- {f.get('path')}: {f.get('detail')}" for f in found[:20]]
+        notice(app, s["id"], "unity_drift", "Unity project drift after this turn:\n" + "\n".join(lines),
+               level="warning", findings=found[:20])
+
+
+async def _held_out_turn_end(app: Any, sid: str) -> None:
+    """Claude Code / Codex have no pre_complete: run the held-out tests after the turn and report the result."""
+    from . import held_out
+
+    res = await held_out.run_on_complete(app, sid)
+    if res.get("status") in ("fail", "error"):
+        notice(app, sid, "held_out", held_out.block_text(res), level="warning", status=res["status"])
+    elif res.get("status") == "pass":
+        notice(app, sid, "held_out", "Held-out acceptance tests passed: " + str(res.get("summary") or ""), level="info",
+               status="pass")
 
 
 async def _end_snapshot(app: Any, sid: str) -> None:
@@ -261,8 +301,24 @@ def last_snapshot(sid: str) -> str | None:
 TRIP_REASON = "A decoy secret was touched; this session was stopped."
 
 
+CHECK_FAILED = "GameDevWorkstation's safety checks failed on this tool call; it was not run."
+
+
 async def pre_tool(app: Any, sid: str, name: str, inp: dict | None, *, cwd: Path | str | None = None,
                    policy: Callable[[str], str | None] | None = None, hookbus_tool: bool = False) -> str | None:
+    """The safety checks below, failing closed: any unexpected error in them refuses the call (and is logged);
+    only cancellation propagates."""
+    try:
+        return await _pre_tool(app, sid, name, inp, cwd=cwd, policy=policy, hookbus_tool=hookbus_tool)
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 - fail closed
+        log.warning("guardrails: pre_tool failed for %s", name, exc_info=True)
+        return CHECK_FAILED
+
+
+async def _pre_tool(app: Any, sid: str, name: str, inp: dict | None, *, cwd: Path | str | None = None,
+                    policy: Callable[[str], str | None] | None = None, hookbus_tool: bool = False) -> str | None:
     """The safety checks for one Claude Code / Agent SDK tool call, in order: kill switch and trip-wire,
     decoy touched, tool policy (so a refused tool never raises a card), taint gate, harness files. Returns the
     refusal text, or None to go on to the tool advice and the approval gate.
@@ -281,9 +337,28 @@ async def pre_tool(app: Any, sid: str, name: str, inp: dict | None, *, cwd: Path
         return TRIP_REASON
     if why := state_refusal(name, inp, cwd=cwd, sid=sid):
         return why
+    try:
+        from . import held_out
+
+        if why := held_out.pre_tool_reason(app, sid, name, inp, cwd):
+            return why
+    except Exception:  # noqa: BLE001 - fail closed
+        log.warning("guardrails: held_out check failed", exc_info=True)
+        return "GameDevWorkstation could not check this tool against the held-out tests."
     if policy is not None and (why := policy(name)):
         return why
     if why := await taint.check_and_confirm(app, sid, name, inp, cwd=cwd):
+        return why
+    try:
+        from . import mcp_pins
+
+        if why := mcp_pins.pre_tool_reason(app, sid, name):
+            return why
+    except Exception:  # noqa: BLE001 - fail closed
+        log.warning("guardrails: mcp_pins check failed", exc_info=True)
+        if name.startswith("mcp__"):
+            return "GameDevWorkstation could not check this MCP tool against its approved definition."
+    if why := await change_checks(app, sid, name, inp, cwd):
         return why
     folder = _folder(app, sid)
     if folder and test_guard.enabled(app):
@@ -305,6 +380,294 @@ async def pre_tool(app: Any, sid: str, name: str, inp: dict | None, *, cwd: Path
                 return ask
             if not (isinstance(res, dict) and res.get("status") == "approved"):
                 return f"User declined. {ask}"
+    return None
+
+
+# --------------------------------------------------------------- agent config written by an agent asks first
+
+async def change_checks(app: Any, sid: str, name: str, inp: dict, cwd: Path | str | None) -> str | None:
+    """Phase 2 checks shared by every harness (the hub's pre_tool and the built-in loop's hook): agent config
+    written, new dependencies, Unity version / package drift. Each asks; returns the refusal text or None."""
+    if what := agent_config_write(name, inp, cwd):
+        why = (f"This changes agent configuration ({what}): settings, hooks, MCP servers or instructions that "
+               "Claude Code, Codex or GameDevWorkstation load for later turns.")
+        try:
+            res = await app.approvals.ask(sid, "agent_config", {"subject": name, "reason": why})
+        except Exception:  # noqa: BLE001 - fail closed
+            return why
+        if not (isinstance(res, dict) and res.get("status") == "approved"):
+            return f"User declined. {why}"
+    try:
+        from . import package_gate, unity_autorun, unity_drift
+
+        if why := await unity_autorun.pre_tool_reason(app, sid, name, inp, cwd):  # Unity launched by shell, live-editor writes
+            return why
+        if why := await package_gate.gate(app, sid, name, inp, cwd):
+            return why
+        if why := await unity_drift.gate(app, sid, name, inp, cwd):
+            return why
+    except Exception:  # noqa: BLE001 - fail closed
+        log.warning("guardrails: package/drift check failed", exc_info=True)
+        return "GameDevWorkstation could not check this tool for new dependencies or Unity version changes."
+    return None
+
+
+async def _change_hook(ev: Any) -> Any:
+    from .hookbus import HookResult
+
+    why = await change_checks(ev.ctx.app, ev.session_id, ev.tool or "", ev.args if isinstance(ev.args, dict) else {},
+                              getattr(ev.ctx, "folder", None))
+    return HookResult("block", reason=why, gate="guardrails") if why else None
+
+
+_CFG_NAME = re.compile(r"(?<![\w-])(\.claude(?:/|\b)|\.mcp\.json|claude(?:\.local)?\.md|agents\.md|gemini\.md|\.codex/|\.gemini/|"
+                       r"\.cursorrules|\.claude\.json|\.gamedevworkstation/(?:hooks|held_out)\.toml)", re.IGNORECASE)
+_PLAN_FILE = re.compile(r"/\.claude/plans/[^/]+\.md$")
+_READ_TOOLS = {"read", "glob", "grep", "ls", "read_file", "list_dir", "search", "search_files", "notebookread", "view"}
+# names a shell glob could be spelling (matched with fnmatch; a leading dot must be written, as in a shell)
+_CFG_NAMES = (".claude", ".codex", ".gemini", ".mcp.json", ".cursorrules", ".claude.json", "claude.md", "claude.local.md",
+              "agents.md", "gemini.md")
+_CFG_DIRS = {".claude", ".codex", ".gemini"}
+_SHELL_READ_CMDS = {"cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg", "ls", "wc", "file", "stat", "diff",
+                    "bat", "nl", "echo", "printf", "pwd", "test", "[", "tree", "du", "realpath", "readlink", "cmp", "od",
+                    "xxd", "strings", "which", "type", "true", "false", "cd", "pushd", "popd", "export", "set", "unset",
+                    "alias", "read", "sleep", "date", "env", "wait", "source", ".", "open", "code", "md5", "md5sum",
+                    "shasum", "sha256sum", "basename", "dirname", "sort", "uniq", "cut", "tr", "jq"}
+_GIT_READ = {"status", "diff", "log", "show", "blame", "grep", "ls-files", "ls-tree", "check-ignore", "rev-parse", "branch",
+             "tag", "remote", "config", "describe", "shortlog", "reflog", "fetch", "add", "commit", "cat-file", "help",
+             "version", "stash", "worktree", "clone", "init", "lfs"}
+_GIT_MERGE = {"pull", "merge", "rebase", "cherry-pick", "revert"}
+_WRITE_ALL = {"mv", "rm", "unlink", "shred", "truncate", "touch", "chmod", "chown", "chflags", "xattr", "rmdir", "mkdir",
+              "sed", "perl", "ruby", "gsed", "ed", "ex", "vi", "vim", "nano", "emacs", "awk", "gawk", "git-rm", "chgrp"}
+_WRITE_LAST = {"cp", "ln", "install", "rsync", "scp", "ditto", "tar", "unzip", "zip", "curl", "wget", "tee", "dd"}
+_WRAPPERS = {"sudo", "env", "command", "nohup", "time", "exec", "nice", "builtin", "doas", "caffeinate", "stdbuf"}
+_SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
+_WILD = frozenset("*?[]!")
+
+
+def _has_agent_files(cwd: Path | str | None) -> bool:
+    if not cwd:
+        return True  # can't tell: assume it has
+    try:
+        d = Path(cwd)
+        return any((d / n).exists() for n in (*_CFG_NAMES, "CLAUDE.md", "AGENTS.md", "GEMINI.md"))
+    except OSError:
+        return True
+
+
+def _cfg_word(word: str, cwd: Path | str | None = None) -> str | None:
+    """Does this (already unquoted) shell word name, or could a glob/brace in it name, an agent-config file?"""
+    for w in _braces(word):
+        w = w.replace("\\", "/")
+        if m := _CFG_NAME.search(w):
+            return m.group(1)
+        if not _WILD & set(w):
+            continue
+        for comp in w.split("/"):
+            c = comp.casefold()
+            if not (_WILD & set(c)) or set(c) <= _WILD:
+                continue
+            for n in _CFG_NAMES:
+                if fnmatch.fnmatchcase(n, c) and (not n.startswith(".") or c.startswith(".")):
+                    return n
+        if cwd:  # a pattern with no letters of its own (`*`, `??`): what does it match on disk
+            try:
+                import glob as _glob
+
+                for hit in _glob.glob(w, root_dir=str(cwd))[:400]:
+                    if any(part.casefold() in _CFG_NAMES for part in hit.replace("\\", "/").split("/")):
+                        return hit
+            except (OSError, ValueError):
+                return w
+    return None
+
+
+def _split_command(x: str) -> list[list[str]] | None:
+    """The command as simple commands (lists of words, quotes and escapes removed the way a shell joins them;
+    redirections kept as their own words). None when it can't be tokenized."""
+    try:
+        lex = shlex.shlex(x, posix=True, punctuation_chars=";&|<>()\n")
+        lex.whitespace = " \t\r"
+        lex.whitespace_split = True
+        lex.commenters = ""
+        toks = list(lex)
+    except ValueError:
+        return None
+    cmds: list[list[str]] = [[]]
+    for t in toks:
+        if t and set(t) <= set(";&|\n()") and not (t.startswith("&") and t != "&" and ">" in t):
+            cmds.append([])
+        else:
+            cmds[-1].append(t)
+    return [c for c in cmds if c]
+
+
+def _is_redirect(t: str) -> bool:
+    return bool(t) and set(t) <= set("<>&|") and ("<" in t or ">" in t)
+
+
+def _patch_names(path: str, cwd: Path | str | None) -> str | None:
+    """The agent-config file a patch file's headers name, '?' if it can't be read (so: ask), or None."""
+    try:
+        base = Path(cwd) if cwd else Path.cwd()
+        f = (base / path).resolve()
+        if base.resolve() not in (f, *f.parents) or not f.is_file() or f.stat().st_size > 8_000_000:
+            return "a patch file that can't be checked"
+        text = f.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "a patch file that can't be read"
+    for ln in text.splitlines():
+        if re.match(r"(?:diff |\+\+\+ |--- |rename (?:to|from) |copy (?:to|from) |\*\*\* )", ln) and (m := _CFG_NAME.search(ln.replace("\\", "/"))):
+            return m.group(1)
+    return None
+
+
+def _simple_write(cmd: list[str], cwd: Path | str | None, in_cfg: bool, depth: int) -> tuple[str | None, bool]:
+    """(the agent-config file this simple command writes or None, whether it left us inside an agent-config folder)."""
+    words: list[str] = []
+    targets: list[str] = []  # redirection targets and what they read from
+    reads_from: list[str] = []
+    i = 0
+    while i < len(cmd):
+        t = cmd[i]
+        if _is_redirect(t) and i + 1 < len(cmd):
+            (targets if ">" in t else reads_from).append(cmd[i + 1])
+            i += 2
+            continue
+        if _is_redirect(t):
+            i += 1
+            continue
+        m = re.match(r"^(\d*)(>>?|&>>?|>\|)(.+)$", t)  # glued: >file, 2>file
+        if m and not t.startswith("-"):
+            targets.append(m.group(3))
+        else:
+            words.append(t)
+        i += 1
+    while words and (re.match(r"^[A-Za-z_]\w*=", words[0]) or words[0] in _WRAPPERS):
+        words = words[1:]
+    # write targets: a name or glob for one counts; a target computed by a substitution can't be checked
+    for tg in targets:
+        if hit := _cfg_word(tg, cwd):
+            return hit, in_cfg
+        if "$(" in tg or "`" in tg or tg.endswith("$"):
+            return "a file name computed by the shell", in_cfg
+        if in_cfg and not tg.startswith("/dev/"):
+            return "a file in an agent-config folder", in_cfg
+    if not words:
+        return None, in_cfg
+    prog, args = os.path.basename(words[0]).casefold(), words[1:]
+    named = lambda ws: next((h for w in ws if (h := _cfg_word(w, cwd))), None)  # noqa: E731
+    plain = [a for a in args if not (a.startswith("-") and len(a) > 1)]
+    if prog in ("cd", "pushd"):
+        return None, bool(plain and any(_CFG_NAME.search(w.replace("\\", "/") + "/") or _cfg_word(w, cwd) for w in plain[:1]))
+    if prog in _SHELLS | {"eval"} and depth < 3:
+        for j, a in enumerate(args):
+            if a == "-c" or (a.startswith("-") and not a.startswith("--") and a.endswith("c")):
+                return (_command_write(args[j + 1], cwd, depth + 1) if j + 1 < len(args) else None), in_cfg
+        if prog == "eval":
+            return _command_write(" ".join(args), cwd, depth + 1), in_cfg
+    if prog == "find" and not {"-exec", "-execdir", "-ok", "-delete", "-fprint", "-fprintf"} & set(args):
+        return None, in_cfg
+    if prog == "xargs" and plain:
+        return _simple_write(plain, cwd, in_cfg, depth)[0] or named(args), in_cfg
+    if prog == "git":
+        sub = next((a for a in plain), "")
+        rest = plain[1:]
+        if sub in ("apply", "am"):
+            if {"--check", "--stat", "--numstat", "--summary"} & set(args):
+                return None, in_cfg
+            files = [a for a in rest] + reads_from
+            if not files or "-" in files:
+                return "a patch read from stdin", in_cfg
+            return next((h for f in files if (h := _patch_names(f, cwd))), None), in_cfg
+        if sub == "submodule" and rest[:1] == ["add"]:
+            return "a git submodule (it pulls in a foreign tree with its own agent files)", in_cfg
+        if sub in _GIT_MERGE or (sub == "stash" and rest[:1] in (["pop"], ["apply"])):
+            return (f"git {sub} (it can bring in agent-config files)" if _has_agent_files(cwd) else None), in_cfg
+        if sub in ("checkout", "restore", "reset", "switch") or sub in ("rm", "mv", "clean"):
+            if hit := named(rest):
+                return hit, in_cfg
+            if sub in ("checkout", "restore") and ("." in rest) and _has_agent_files(cwd):
+                return f"git {sub} . (it can restore agent-config files)", in_cfg
+            return None, in_cfg
+        if sub in _GIT_READ or not sub:
+            return None, in_cfg
+        return named(args), in_cfg
+    if prog == "patch":
+        inputs = [args[j + 1] for j, a in enumerate(args) if a in ("-i", "--input") and j + 1 < len(args)]
+        files = inputs + reads_from
+        if "--dry-run" in args:
+            return None, in_cfg
+        if not files:
+            return named(args) or "a patch read from stdin", in_cfg
+        return named(args) or next((h for f in files if (h := _patch_names(f, cwd))), None), in_cfg
+    if prog in _SHELL_READ_CMDS or prog in ("pwd", "open"):
+        return None, in_cfg
+    if prog == "dd":
+        return next((h for a in args if a.startswith("of=") and (h := _cfg_word(a[3:], cwd))), None), in_cfg
+    if prog == "tee":
+        return named(plain), in_cfg
+    if prog in _WRITE_LAST - {"tee", "dd"}:
+        dest = [plain[-1]] if plain else []
+        dest += [args[j + 1] for j, a in enumerate(args) if a in ("-t", "--target-directory") and j + 1 < len(args)]
+        dest += [a.split("=", 1)[1] for a in args if a.startswith("--target-directory=")]
+        if prog in ("tar", "unzip", "zip", "curl", "wget"):
+            dest = args  # extract/-o/-d targets can be anywhere in the arguments
+        return named(dest), in_cfg
+    if prog in _WRITE_ALL:
+        return named(args), in_cfg
+    return named(args), in_cfg  # an unknown program or an interpreter naming the file: conservative
+
+
+def _command_write(x: str, cwd: Path | str | None = None, depth: int = 0) -> str | None:
+    """The agent-config file a shell command line would write, or None. A plain read of one never counts; only the
+    real write targets (redirections, tee/cp/mv/ln/install/rsync/dd destinations, sed -i files, ...) count, and
+    interpreters or unknown programs that name one are treated as writing it."""
+    code = []  # heredoc bodies: data for a redirect or cat, code when fed to a shell or interpreter
+
+    def _doc(m: re.Match) -> str:
+        if _INTERP.match(os.path.basename(m.group(1).split()[0] if m.group(1).split() else "")) or re.search(
+                r"\b(?:sh|bash|zsh|python[\d.]*|node|ruby|perl)\b", m.group(1)):
+            code.append(m.group(3))
+        return m.group(1) + "\n"
+    x = re.sub(r"(?ms)^([^\n]*?<<-?\s*['\"]?(\w+)['\"]?[^\n]*)\n(.*?)(?:^[ \t]*\2[ \t]*$|\Z)", _doc, x)
+    if any(_CFG_NAME.search(c) for c in code):
+        return _CFG_NAME.search("\n".join(code)).group(1)
+    cmds = _split_command(x)
+    if cmds is None:  # unbalanced quotes etc.: look at the text with the quote characters removed, any name counts
+        m = _CFG_NAME.search(re.sub(r"['\"]", "", x).replace("\\", "/"))
+        return m.group(1) if m else None
+    in_cfg = False
+    for c in cmds:
+        hit, in_cfg = _simple_write(c, cwd, in_cfg, depth)
+        if hit:
+            return hit
+    return None
+
+
+def agent_config_write(name: str, inp: dict, cwd: Path | str | None = None) -> str | None:
+    """The agent-config file a tool call would write (project or anywhere), or None. Reads never count. A shell
+    command is normalised first (quotes and escapes removed as a shell joins words, braces expanded, words that are
+    globs matched against the config names) and only its write targets count; see _command_write."""
+    base = name.rsplit("__", 1)[-1].lower()
+    if base in _READ_TOOLS:
+        return None
+    for k, v in inp.items():
+        vals = v if isinstance(v, list) else [v]
+        for x in vals:
+            if not isinstance(x, str):
+                continue
+            kl = k.lower()
+            if kl in PATH_KEYS and (m := _CFG_NAME.search(x.replace("\\", "/"))):
+                if _PLAN_FILE.search(x.replace("\\", "/")):
+                    continue  # Claude Code's own plan file (Plan mode), not configuration
+                return m.group(1)
+            if kl in COMMAND_KEYS and (hit := _command_write(x, cwd)):
+                return hit
+            if kl in ("patch", "input", "diff") and (m := re.search(
+                    r"^(?:\*\*\* (?:Add|Update|Delete) File:|\+\+\+ |--- ).*?" + _CFG_NAME.pattern, x,
+                    re.IGNORECASE | re.MULTILINE)):
+                return m.group(1)
     return None
 
 

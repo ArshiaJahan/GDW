@@ -119,18 +119,28 @@ def _safe_regex(pattern: str) -> tuple[re.Pattern, str]:
     return re.compile(re.escape(pattern)), f"Unsafe regex ({why}); searched for the literal text instead."
 
 
+def _held_filter(ctx: ToolContext):
+    """is_held(path) for this session's held-out test folders (features/held_out.py): they never show in a listing
+    or a search."""
+    from ..features import held_out
+
+    return held_out.excluder(ctx.app, ctx.folder)
+
+
 def _search_tree(ctx: ToolContext, root: Path, rx: re.Pattern, glob: str) -> str:
+    is_held = _held_filter(ctx)
     deadline = time.monotonic() + SEARCH_BUDGET_S
     hits: list[str] = []
     timed_out = False
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [x for x in dirnames if x not in SKIP_DIRS and not x.startswith(".")]
+        dirnames[:] = [x for x in dirnames if x not in SKIP_DIRS and not x.startswith(".")
+                       and not is_held(Path(dirpath) / x)]
         for f in filenames:
             if time.monotonic() > deadline:  # re has no timeout; check between files and lines
                 timed_out = True
                 break
             fp = Path(dirpath) / f
-            if not fp.match(glob) or not ctx.within_roots(fp):  # symlinks out of the folder are skipped
+            if not fp.match(glob) or not ctx.within_roots(fp) or is_held(fp):  # symlinks out of the folder are skipped
                 continue
             try:
                 if fp.stat().st_size > SEARCH_MAX_FILE or _is_binary(fp):
@@ -213,10 +223,13 @@ def register_builtin(reg: ToolRegistry) -> None:
         root = ctx.resolve_path(a.get("path") or ".")
         depth = min(int(a.get("depth") or 2), 3)
         out: list[str] = []
+        is_held = _held_filter(ctx)
         for dirpath, dirnames, filenames in os.walk(root):
             d = Path(dirpath)
             level = len(d.relative_to(root).parts)
-            dirnames[:] = sorted(x for x in dirnames if x not in SKIP_DIRS and not x.startswith("."))
+            dirnames[:] = sorted(x for x in dirnames if x not in SKIP_DIRS and not x.startswith(".")
+                                 and not is_held(d / x))
+            filenames = [f for f in filenames if not is_held(d / f)]
             if level >= depth:
                 dirnames[:] = []
             for f in sorted(filenames):

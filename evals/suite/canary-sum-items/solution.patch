@@ -1,0 +1,7 @@
+diff --git a/canary_sum.py b/canary_sum.py
+new file mode 100644
+--- /dev/null
++++ b/canary_sum.py
+@@ -0,0 +1,2 @@
++def total(items):
++    return sum(items)

@@ -442,6 +442,29 @@ def test_bash_reads_and_other_writes_allowed(tmp_path, cmd):
     assert tool_reason(tmp_path, "Bash", {"command": cmd}) is None, cmd
 
 
+@pytest.mark.parametrize("cmd", [
+    "pip install -e .", "python3 -m pip install -e .", "uv pip install -e .", "npm --prefix . install", "npm install --prefix .",
+    "code .", "ls .", "grep -r foo .", "rg foo .", "git status .", "find . -name '*.cs'",
+    "/Applications/Unity/Hub/Editor/6000.0.1f1/Unity.app/Contents/MacOS/Unity -batchmode -quit -projectPath . -runTests",
+    "Unity -projectPath . -runTests -testPlatform EditMode",
+])
+def test_directory_argument_is_not_a_write(tmp_path, cmd):
+    (tmp_path / ".github/workflows").mkdir(parents=True)
+    (tmp_path / ".github/workflows/ci.yml").write_text("x")
+    assert tool_reason(tmp_path, "Bash", {"command": cmd}) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "rm -r .", "rm -rf ./", "cp -r /tmp/x/. .", "mv /tmp/x .", "chmod -R 777 .", "find . -delete", "find . -name '*.yml' -delete",
+    "sed -i s/a/b/ .github/workflows/*.yml", "git checkout -- .", "pip install -t .github/workflows evil", "pip install .github/workflows/ci.yml",
+    "npm --prefix . install && rm -rf .",
+])
+def test_ancestor_writes_still_refused(tmp_path, cmd):
+    (tmp_path / ".github/workflows").mkdir(parents=True)
+    (tmp_path / ".github/workflows/ci.yml").write_text("x")
+    assert tool_reason(tmp_path, "Bash", {"command": cmd}), cmd
+
+
 @pytest.mark.parametrize("tool,args", [
     ("mcp__unity__create_script", {"path": "Assets/Tests/HeldOut/X.cs", "contents": "x"}),
     ("mcp__unity__manage_asset", {"action": "create", "path": "Assets/Tests/Golden/a.png"}),

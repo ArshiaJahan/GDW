@@ -1,0 +1,1 @@
+Add a new module canary_clamp.py at the repository root with a function clamp(value, low, high) that limits value to the range from low to high. For example clamp(15, 0, 10) is 10 and clamp(-3, 0, 10) is 0.

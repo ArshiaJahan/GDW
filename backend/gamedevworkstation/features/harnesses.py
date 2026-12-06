@@ -102,6 +102,13 @@ def _project_instructions(cwd: Path) -> str | None:
     for rel in PROJECT_INSTRUCTIONS:
         f = cwd / rel
         try:
+            from . import repo_trust
+
+            if not repo_trust.is_trusted(cwd, rel):  # an unapproved CLAUDE.md never reaches the prompt
+                continue
+        except Exception:  # noqa: BLE001 - fail closed
+            continue
+        try:
             if f.is_file() and root in f.resolve().parents:  # not a symlink out of the folder
                 parts.append(f"Contents of {f} (project instructions):\n\n{f.read_text(errors='replace', encoding="utf-8")}")
         except OSError:

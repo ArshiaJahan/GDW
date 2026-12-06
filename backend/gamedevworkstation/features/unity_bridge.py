@@ -972,6 +972,10 @@ class UnityBridge:
     async def _run(self, session: dict, cmd: str, consent: dict | None) -> tuple[int | None, str, str, str]:
         """Run a command line as a run_command job under the hook context.
         (exit code or None when it didn't run, output, RESULT line, refusal text)."""
+        from . import unity_autorun  # code that runs by itself when Unity opens the project: ask first
+
+        if why := await unity_autorun.guard_open(self.app, session, session.get("folder")):
+            return None, "", "", why
         ctx = hook_context(self.app, session, consent=consent)
         out = await self.app.tools.run(ctx, "run_command", {"command": cmd, "timeout_s": self.batch_timeout()})
         code, body, res = _cmd_result(out.text)

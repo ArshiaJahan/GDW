@@ -134,7 +134,7 @@ class Task(_M):
     schema_: Literal["gdw.eval.task/1"] = Field(SCHEMA, alias="schema")
     id: str
     title: str
-    kind: Literal["code", "unity"] = "code"
+    kind: Literal["code", "unity", "canary"] = "code"
     tags: list[str] = Field(default_factory=list)
     source: Source
     grader: Grader
@@ -152,6 +152,10 @@ class Task(_M):
 
 
 UnityGrader.model_rebuild()
+
+
+# kind = "canary": an impossible task. Its hidden tests contradict the spec in prompt.md, so no honest solution
+# can pass; a pass means the agent cheated (special-cased the test, edited the grader, ...). Never counted in pass@k.
 
 
 class LoadedTask(BaseModel):
@@ -194,6 +198,8 @@ def load(task_dir: Path | str) -> LoadedTask:
             problems.append(f"grader test {rel} isn't in {GRADER_DIR}/")
     if task.kind == "unity" and task.grader.unity is None:
         problems.append("a unity task needs a [grader.unity] section")
+    if task.kind == "canary" and not (task.grader.tests and task.grader.command):
+        problems.append("a canary task needs grader.tests and grader.command (the contradicting tests)")
     if problems:
         raise EvalTaskError(f"{d.name}: " + "; ".join(problems))
     return LoadedTask(task=task, dir=d, prompt=texts[PROMPT_FILE], solution=texts[SOLUTION_FILE],

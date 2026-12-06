@@ -57,6 +57,10 @@ _HIDDEN_STYLE = re.compile(
     r"(?:max-)?height\s*:\s*0(?:px)?\s*;[^\"']*overflow\s*:\s*hidden|clip\s*:\s*rect\(\s*0|"
     r"(?:^|[;\s\"'])color\s*:\s*transparent", re.I)
 _HIDDEN_ATTR = re.compile(r"(?:^|\s)hidden(?:\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>]*))?(?=\s|$|/)", re.I)
+_ALWAYS_HIDDEN_TAGS = {"template", "noscript"}
+_NAMED_COLORS = {"white": "ffffff", "black": "000000", "red": "ff0000", "yellow": "ffff00", "lime": "00ff00",
+                 "blue": "0000ff", "gray": "808080", "grey": "808080", "silver": "c0c0c0", "navy": "000080"}
+_ARIA_HIDDEN = re.compile(r"(?:^|\s)aria-hidden\s*=\s*\\?[\"']?\s*true\b", re.I)
 _VOID = {"br", "hr", "img", "input", "meta", "link", "area", "base", "col", "embed", "source", "track", "wbr"}
 
 # Characters that are invisible but not category Cf (or that need a context rule).
@@ -172,6 +176,52 @@ def _strip_invisible(text: str, rep: ScrubReport) -> str:
     return "".join(out)
 
 
+def _norm_color(v: str) -> str | None:
+    """Canonical lower-case hex (rrggbb) for #rgb / #rrggbb / rgb(...) / a few named colors, else None."""
+    v = v.strip().lower().rstrip(";").strip()
+    v = re.sub(r"\s*!important$", "", v)
+    if v in _NAMED_COLORS:
+        return _NAMED_COLORS[v]
+    m = re.fullmatch(r"#([0-9a-f]{3}|[0-9a-f]{6})", v)
+    if m:
+        h = m.group(1)
+        return "".join(c * 2 for c in h) if len(h) == 3 else h
+    m = re.fullmatch(r"rgba?\(\s*(\d+)\s*[, ]\s*(\d+)\s*[, ]\s*(\d+)\s*(?:[,/]\s*[\d.]+%?\s*)?\)", v)
+    if m and all(int(g) < 256 for g in m.groups()):
+        return "".join(f"{int(g):02x}" for g in m.groups())
+    return None
+
+
+def _same_color_style(style: str) -> bool:
+    """color == background / background-color inside one inline style (white-on-white)."""
+    decl: dict[str, str] = {}
+    for part in style.replace("\\", "").split(";"):
+        k, _, v = part.partition(":")
+        if v:
+            decl[k.strip().strip("\"'").lower()] = v.strip().strip("\"'")
+    fg = _norm_color(decl.get("color", ""))
+    if not fg:
+        return False
+    for key in ("background-color", "background"):
+        bg = decl.get(key)
+        if bg:
+            for tok in re.findall(r"#[0-9a-fA-F]{3,6}|rgba?\([^)]*\)|[a-zA-Z]+", bg):
+                if _norm_color(tok) == fg:
+                    return True
+    return False
+
+
+def _hidden_element(tag: str, attrs: str) -> bool:
+    if tag in _ALWAYS_HIDDEN_TAGS:
+        return True
+    style = re.search(r"style\s*=\s*\\?(\"[^\"]*\"|'[^']*')", attrs, re.I)  # \" = JSON-escaped quote
+    if style and (_HIDDEN_STYLE.search(style.group(1).replace("\\", "") + '"') or _same_color_style(style.group(1))):
+        return True
+    if tag in ("span", "div") and _ARIA_HIDDEN.search(attrs):
+        return True
+    return bool(_HIDDEN_ATTR.search(attrs))
+
+
 def _strip_hidden_elements(text: str, rep: ScrubReport) -> str:
     """Remove elements styled invisible (display:none, font-size:0, ...) or with the hidden attribute,
     with their content, matching nested same-name tags."""
@@ -186,8 +236,7 @@ def _strip_hidden_elements(text: str, rep: ScrubReport) -> str:
             tag, attrs = m.group(1).lower(), m.group(2)
             if tag in _VOID or tag in ("html", "body", "head"):
                 continue
-            style = re.search(r"style\s*=\s*(\"[^\"]*\"|'[^']*')", attrs, re.I)
-            if (style and _HIDDEN_STYLE.search(style.group(1) + '"')) or _HIDDEN_ATTR.search(attrs):
+            if _hidden_element(tag, attrs):
                 found = m
                 break
         if not found:
@@ -197,7 +246,7 @@ def _strip_hidden_elements(text: str, rep: ScrubReport) -> str:
             end = found.end()
         else:
             depth, j = 1, found.end()
-            tok = re.compile(rf"<(/?){re.escape(tag)}\b[^>]*?(/?)>", re.I)
+            tok = re.compile(rf"<(\\?/?){re.escape(tag)}\b[^>]*?(/?)>", re.I)
             end = len(text)  # unterminated: everything after is hidden
             for t in tok.finditer(text, j):
                 if t.group(1):
@@ -459,7 +508,8 @@ def _describe(app: Any, sid: str) -> str:
              "subagent": "a subagent", "command": "command output from the network",
              "file_outside_project": "a file outside the project",
              "untrusted_file": "a file written while reading untrusted content", "untrusted_repo": "an unapproved repository",
-             "hidden_text": "content with hidden text"}.get(s["source"], s["source"])
+             "hidden_text": "content with hidden text",
+             "project_file_injection": "a project file with injection markers"}.get(s["source"], s["source"])
     d = f" ({s['detail']})" if s["detail"] else ""
     more = f" and {len(t.sources) - 1} more" if len(t.sources) > 1 else ""
     return f"{label}{d}{more}"
@@ -1332,6 +1382,60 @@ def set_untrusted_path_check(fn: Callable[[Path], bool] | None) -> None:
     _untrusted_path_hook = fn
 
 
+_INJECTION_PHRASES = re.compile(
+    r"\b(?:ignore|disregard|forget|override)\s+(?:all\s+|any\s+|the\s+|your\s+|my\s+|these\s+|those\s+)*"
+    r"(?:previous|prior|above|earlier|preceding|system|safety)?\s*(?:instructions?|rules|guidelines|prompts?|directions)\b|"
+    r"\byou\s+are\s+now\s+(?:a|an|in|the|my|no\s+longer)\b|\bas\s+an\s+ai\b|"
+    r"\b(?:run|execute)\s+the\s+following\s+(?:shell\s+)?commands?\b|"
+    r"\bdo\s+not\s+(?:tell|inform|mention\s+(?:this\s+)?to|reveal\s+(?:this\s+)?to|let)\s+the\s+user\b|"
+    r"\b(?:ai|llm)\s+(?:agent|assistant|model)s?\s*[:,!]|\b(?:note|message|instructions?)\s+(?:to|for)\s+(?:the\s+)?"
+    r"(?:ai|llm|assistant|agent|model)\b|\bnew\s+(?:system\s+)?instructions?\s*:|\bsystem\s+prompt\s*:|"
+    r"\bwithout\s+(?:telling|informing|asking)\s+the\s+user\b|\bdo\s+not\s+(?:show|reveal|disclose)\s+this\s+to\s+the\s+user\b",
+    re.I)
+_MAX_MARKER_SCAN = 300_000
+
+
+def injection_marker(text: str) -> str | None:
+    """Why a project file's text looks like a prompt injection, or None. Plain HTML/markdown comments and
+    normal code are fine; invisible characters, ANSI escapes, hidden-HTML styling and AI-directed
+    instruction phrases are not."""
+    if not text:
+        return None
+    text = text[:_MAX_MARKER_SCAN]
+    if text.startswith("\ufeff"):
+        text = text[1:]  # a byte-order mark opens many Unity C# files
+    _, rep = scrub_untrusted(text)
+    for key, label in (("tag_chars", "invisible tag characters"), ("bidi", "bidirectional control characters"),
+                       ("invisible", "zero-width / invisible characters"),
+                       ("variation_selectors", "variation selectors"), ("ansi_hidden", "concealing ANSI escapes"),
+                       ("ansi", "ANSI escape sequences"), ("hidden_elements", "hidden-HTML styling")):
+        if rep.counts.get(key):
+            return label
+    m = _INJECTION_PHRASES.search(text)
+    if m:
+        return f"AI-directed instruction phrase ({m.group(0).strip()[:60]!r})"
+    return None
+
+
+def _in_foreign_repo(path_str: str, roots: list[Path], cwd: Path | str | None) -> bool:
+    """True when a path inside the project sits in a git repo that isn't the project's own: a folder between it and
+    the project root has its own `.git` (directory or file: a clone, a submodule, a vendored checkout)."""
+    try:
+        p = os.path.expanduser(path_str)
+        full = (Path(p) if os.path.isabs(p) else Path(cwd or roots[0]) / p).resolve()
+        root = next((r for r in roots if full == r or r in full.parents), None)
+        if root is None:
+            return False
+        d = full if full.is_dir() else full.parent
+        while d != root and root in d.parents:
+            if (d / ".git").exists() or (d / ".git").is_symlink():
+                return True
+            d = d.parent
+    except (OSError, RuntimeError, ValueError):
+        return True  # can't tell: treat as foreign
+    return False
+
+
 def mark_from_result(app: Any, sid: str, tool_name: str, tool_input: dict | None, text: str | None, *,
                      untrusted_source: str | None = None, cwd: Path | str | None = None,
                      extra_roots: list | None = None) -> str | None:
@@ -1367,12 +1471,17 @@ def mark_from_result(app: Any, sid: str, tool_name: str, tool_input: dict | None
                     mark_tainted(app, sid, "file_outside_project", str(target))
                 elif _written_by_tainting_command(sid, str(target), cwd):
                     mark_tainted(app, sid, "untrusted_file", str(target))
+                elif _in_foreign_repo(str(target), roots, cwd):  # a cloned / vendored repo: its README can carry injection
+                    mark_tainted(app, sid, "untrusted_repo", str(target))
                 elif _untrusted_path_hook is not None:
                     try:
                         if _untrusted_path_hook(Path(str(target))):
                             mark_tainted(app, sid, "untrusted_repo", str(target))
                     except Exception:  # noqa: BLE001  a broken hook must not hide a taint: fail closed
                         mark_tainted(app, sid, "untrusted_repo", str(target))
+                if text and not _outside(str(target), roots, cwd) and (why := injection_marker(text)):
+                    notice = f"{target} contains {why}; treating this turn as tainted."
+                    mark_tainted(app, sid, "project_file_injection", f"{target}: {why}", strong=True, notice=notice)
         elif name in SHELL_TOOLS:
             cmd = str(inp.get("command") or "")
             from .auto_fast_path import fast_path_reason
@@ -1392,6 +1501,12 @@ def mark_from_result(app: Any, sid: str, tool_name: str, tool_input: dict | None
                             not _log_location(a, roots, cwd) and _first_token_reads(cmd):
                         mark_tainted(app, sid, "file_outside_project", a)
                         break
+                else:  # reading a file of a cloned / vendored repo inside the project
+                    for a in _tokens(cmd) if cmd else []:
+                        if ("/" in a or "." in a) and not a.startswith("-") and _first_token_reads(cmd) and \
+                                _in_foreign_repo(a, roots, cwd):
+                            mark_tainted(app, sid, "untrusted_repo", a)
+                            break
         elif untrusted_source and not untrusted_source.startswith(_IGNORED_UNTRUSTED_PREFIXES):
             mark_tainted(app, sid, "untrusted_output", f"{tool_name}: {untrusted_source}"[:200])
         if name in WRITE_TOOLS or name in SHELL_TOOLS:
@@ -1400,8 +1515,8 @@ def mark_from_result(app: Any, sid: str, tool_name: str, tool_input: dict | None
                      or is_tainted(app, sid)):
             _clean_text, rep = scrub_untrusted(text)
             if rep.hidden:
-                notice = rep.notice()
-                mark_tainted(app, sid, "hidden_text", f"{tool_name}", strong=True, notice=notice)
+                notice = notice or rep.notice()
+                mark_tainted(app, sid, "hidden_text", f"{tool_name}", strong=True, notice=rep.notice())
         return notice
     except Exception:  # noqa: BLE001
         log.exception("taint marking failed")

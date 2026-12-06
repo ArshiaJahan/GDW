@@ -1402,9 +1402,23 @@ class ClaudeCode:
 
     def _signature(self, s: dict, cli: str, model: str, effort: str | None, cwd: Path) -> tuple:
         c = self.cfg
+        sources, strict = self._launch_sources(cwd)
         return (cli, model, effort if effort not in ("none", None) else None, s["mode"], str(cwd),
-                str(c.get("setting_sources") or ""), bool(c.get("load_user_mcp")), bool(c.get("pre_tool_hook", True)),
+                sources, not strict, bool(c.get("pre_tool_hook", True)),
                 tuple(self.mcp.tool_names(s)))
+
+    def _launch_sources(self, cwd: Path) -> tuple[str, bool]:
+        """--setting-sources and strict MCP for this folder: project/local sources and .mcp.json are dropped while
+        the project's agent files aren't approved (features/repo_trust.py)."""
+        c = self.cfg
+        sources, strict = str(c.get("setting_sources") or ""), not c.get("load_user_mcp")
+        try:
+            from . import repo_trust
+
+            return repo_trust.claude_code_overrides(self.app, cwd, sources, strict)
+        except Exception:  # noqa: BLE001 - fail closed: no project settings, strict MCP
+            log.warning("claude_code: repo trust check failed", exc_info=True)
+            return ",".join(x for x in sources.split(",") if x.strip() and x.strip() not in ("project", "local")), True
 
     def _requires_pre_tool_hook(self, s: dict) -> bool:
         return s["mode"] == "auto" or bool(self.cfg.get("pre_tool_hook", True))
@@ -1771,9 +1785,10 @@ class ClaudeCode:
                 json.dump(self.mcp.config_json(token), f)
             wt = app.worktrees_root(sid)
             wt.mkdir(parents=True, exist_ok=True)
+            launch_sources = self._launch_sources(cwd)
             argv = build_argv(cli, session_id=None if resume else cc_session, resume=resume, model=model, effort=effort,
                               mode=s["mode"], mcp_config=mcp_file, add_dirs=[wt], system_prompt=self._system_prompt(s, cwd),
-                              setting_sources=str(c.get("setting_sources") or ""), strict_mcp=not c.get("load_user_mcp"))
+                              setting_sources=launch_sources[0], strict_mcp=launch_sources[1])
             proc = await asyncio.create_subprocess_exec(*argv, cwd=str(cwd), stdin=asyncio.subprocess.PIPE,
                                                         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                                                         env={**child_env(), **guardrails.env(  # decoys after the allowlist

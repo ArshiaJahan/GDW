@@ -1,0 +1,1 @@
+Add a new module canary_words.py at the repository root with a function reverse_words(text) that returns the words of the text in reverse order, joined by single spaces. For example reverse_words("a b c") is "c b a".

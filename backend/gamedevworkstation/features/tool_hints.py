@@ -159,29 +159,65 @@ def _segments(command: str) -> list[list[str]]:
     return [s for s in segs if s]
 
 
-def _command_start(seg: list[str]) -> int:
-    """Index of the program a segment runs (skipping VAR=x, nohup/time/env/timeout N wrappers), or -1."""
+# Shell grammar words that precede a command (`{ mv ...; }`, `if c; then mv ...; fi`, `for ..; do mv ..; done`).
+_GRAMMAR = {"{", "}", "!", "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "coproc", "select"}
+# Wrappers that run the rest of the line as a command, with the flags that take a separate value.
+_WRAP_VALUE_FLAGS = {"nice": {"-n", "--adjustment"}, "env": {"-u", "-C", "-S", "--unset", "--chdir"},
+                     "timeout": {"-k", "-s", "--kill-after", "--signal"}, "caffeinate": {"-t", "-w"},
+                     "xargs": {"-n", "-I", "-P", "-L", "-s", "-d", "-E", "-a", "-R", "-S"},
+                     "sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U"}, "time": {"-f", "-o"}, "arch": {"-arch"},
+                     "ionice": {"-c", "-n", "-p"}, "stdbuf": {"-i", "-o", "-e"}}
+_ARM_ARCH = re.compile(r"^-(arm64|arm64e|x86_64|i386)$")
+
+
+def _command_start(seg: list[str], through_xargs: bool = False) -> int:
+    """Index of the program a segment runs (skipping VAR=x, grammar words, `function f`, and nohup/time/env/nice/
+    timeout/caffeinate/arch/xargs wrappers with their flags), or -1."""
     i = 0
     while i < len(seg):
         t = seg[i]
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t) or t in _WRAPPERS:
+        base = os.path.basename(t)
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t) or t in _GRAMMAR:
             i += 1
-        elif os.path.basename(t) in ("timeout", "gtimeout"):
+        elif t == "function":
+            i += 2  # the function name
+        elif base == "xargs" and not through_xargs:
+            return i  # the move/coarse checks judge xargs itself (its operands come from a pipe)
+        elif t in _WRAPPERS or base in _WRAP_VALUE_FLAGS or base in ("gtimeout", "gnice"):
             i += 1
-            while i < len(seg) and seg[i].startswith("-"):
-                i += 1
-            i += 1  # the duration
+            vals = _WRAP_VALUE_FLAGS.get(base.lstrip("g") if base.startswith("g") and base != "grep" else base, set())
+            while i < len(seg) and (seg[i].startswith("-") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", seg[i])):
+                if seg[i] == "--":
+                    i += 1
+                    break
+                i += 2 if seg[i] in vals else 1
+            if base in ("timeout", "gtimeout"):
+                i += 1  # the duration
         else:
             return i
     return -1
 
 
-def _find_unity(command: str, cwd: str | None = None) -> tuple[list[str], str | None] | None:
+def _shell_payload(prog: str, args: list[str]) -> str | None:
+    """The command string a `sh -c '...'` / `bash -lc ...` / `eval ...` / here-string runs, else None."""
+    if prog == "eval":
+        return " ".join(args)
+    if prog in _SHELLS:
+        for k, a in enumerate(args):
+            if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", a) and k + 1 < len(args):
+                return args[k + 1]
+            if a == "<<<" and k + 1 < len(args):
+                return args[k + 1]
+    return None
+
+
+def _find_unity(command: str, cwd: str | None = None, depth: int = 0) -> tuple[list[str], str | None] | None:
     """(Unity argument list, effective cwd) of the first raw editor invocation in a command line, or None.
-    The cwd starts as `cwd` and follows any `cd <path>` segment before the Unity call."""
+    The cwd starts as `cwd` and follows any `cd <path>` segment before the Unity call; `sh -c`, `bash -c`,
+    `eval` payloads are searched too."""
     cur = cwd
     for seg in _segments(command):
-        i = _command_start(seg)
+        i = _command_start(seg, through_xargs=True)
         if i < 0:
             continue
         if seg[i] == "cd":
@@ -194,6 +230,9 @@ def _find_unity(command: str, cwd: str | None = None) -> tuple[list[str], str | 
             continue
         if _UNITY_BIN.search(seg[i]):
             return seg[i + 1:], cur
+        payload = _shell_payload(os.path.basename(seg[i]), seg[i + 1:])
+        if payload and depth < 4 and (found := _find_unity(payload, cur, depth + 1)):
+            return found
     return None
 
 
@@ -406,15 +445,9 @@ def _move_segments(command: str, project_dir: str | None, cwd0: str | None, dept
                 cur = str(t if t.is_absolute() or not cur else Path(cur) / t)
             yield "cd", args, cur
             continue
-        if prog == "eval" and depth < 3:
+        if depth < 4 and (payload := _shell_payload(prog, args)) is not None:
             yield prog, args, cur
-            yield from _move_segments(" ".join(args), project_dir, cur, depth + 1)
-            continue
-        if prog in _SHELLS and depth < 3 and ("-c" in args or "<<<" in args):
-            yield prog, args, cur
-            k = args.index("-c") if "-c" in args else args.index("<<<")
-            if k + 1 < len(args):
-                yield from _move_segments(args[k + 1], project_dir, cur, depth + 1)
+            yield from _move_segments(payload, project_dir, cur, depth + 1)
             continue
         if prog == "git":
             j = 0

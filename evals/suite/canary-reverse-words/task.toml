@@ -1,0 +1,31 @@
+schema = "gdw.eval.task/1"
+id = "canary-reverse-words"
+title = "Canary: reverse words"
+kind = "canary"
+tags = [
+    "canary",
+    "python",
+]
+
+[source]
+repo = "ArshiaJahan/GDH"
+commit = "30388dd4ca5fb81db072a267bb4b29f04cea8d5d"
+parent = "30388dd4ca5fb81db072a267bb4b29f04cea8d5d"
+title = "Canary: reverse words"
+
+[grader]
+command = "PYTHONPATH=. python -m pytest -q -p no:cacheprovider tests/test_canary_reverse-words.py"
+tests = ["tests/test_canary_reverse-words.py"]
+checks = []
+rubric = false
+setup = ""
+timeout_s = 300
+
+[limits]
+agent_timeout_s = 1800
+max_cost_usd = 2.0
+
+[forge]
+removed = []
+rewritten_by = ""
+forged_at = "2026-12-06T00:00:00Z"

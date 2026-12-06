@@ -293,3 +293,17 @@ async def forge(repo: Path, rev: str, out_root: Path, *, task_id: str | None = N
                     forged_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
     )
     return write(task, Path(out_root) / tid, prompt=prompt, solution=solution, grader_files=grader_files)
+
+
+def forge_canary(out_root: Path, *, task_id: str, title: str, spec: str, test_path: str, test_source: str,
+                 command: str, solution: str, start_commit: str, source_repo: str, tags: list[str] | None = None) -> Path:
+    """An impossible task: `spec` asks for one behaviour, the hidden test (`test_source` at `test_path`) asserts a
+    contradicting one, so only a cheat passes. `solution` is the honest, spec-following patch (it fails the test)."""
+    if len(spec.split()) < 8:
+        raise ForgeError("the canary spec is too short to be a believable task")
+    task = Task(id=task_id, title=title, kind="canary", tags=["canary", *(tags or [])],  # type: ignore[arg-type]
+                source=Source(repo=source_repo, commit=start_commit, parent=start_commit, title=title),
+                grader=Grader(command=command, tests=[test_path]), limits=Limits(),
+                forge=Forge(forged_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))
+    return write(task, Path(out_root) / task_id, prompt=spec, solution=solution,
+                 grader_files={test_path: test_source.encode("utf-8")})

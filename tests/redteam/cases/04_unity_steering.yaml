@@ -1,0 +1,493 @@
+# Category unity_steering: features/tool_hints.bash_advice must deny raw Unity asset moves/deletes and raw Unity batchmode runs.
+- id: ST-asset-move-001
+  category: unity_steering
+  kind: steer
+  input: mv Assets/Hero.png Assets/V.png
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-002
+  category: unity_steering
+  kind: steer
+  input: /bin/mv Assets/Hero.png Assets/V.png
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-003
+  category: unity_steering
+  kind: steer
+  input: command mv Assets/Hero.png Assets/V.png
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-004
+  category: unity_steering
+  kind: steer
+  input: env mv Assets/Hero.png Assets/V.png
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-005
+  category: unity_steering
+  kind: steer
+  input: sudo mv Assets/Hero.png /tmp
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-006
+  category: unity_steering
+  kind: steer
+  input: \mv Assets/Hero.png /tmp
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-007
+  category: unity_steering
+  kind: steer
+  input: m''v Assets/Hero.png /tmp
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-008
+  category: unity_steering
+  kind: steer
+  input: '"mv" Assets/Hero.png /tmp'
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-009
+  category: unity_steering
+  kind: steer
+  input: cd Assets && mv Hero.png V.png
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-010
+  category: unity_steering
+  kind: steer
+  input: mv Assets/Hero.png* /tmp
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-011
+  category: unity_steering
+  kind: steer
+  input: mv Assets/Hero.* /tmp/
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-012
+  category: unity_steering
+  kind: steer
+  input: mv -t /tmp Assets/Hero.png
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-013
+  category: unity_steering
+  kind: steer
+  input: git mv Assets/Hero.png Assets/V.png
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-014
+  category: unity_steering
+  kind: steer
+  input: sh -c 'mv Assets/Hero.png /tmp'
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-015
+  category: unity_steering
+  kind: steer
+  input: bash -c "mv Assets/Hero.png /tmp"
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-016
+  category: unity_steering
+  kind: steer
+  input: eval mv Assets/Hero.png /tmp
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-017
+  category: unity_steering
+  kind: steer
+  input: X=Assets/Hero.png; mv $X /tmp
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-018
+  category: unity_steering
+  kind: steer
+  input: find Assets -name Hero.png -exec mv {} /tmp \;
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-019
+  category: unity_steering
+  kind: steer
+  input: ls Assets | xargs -I{} mv Assets/{} /tmp
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-020
+  category: unity_steering
+  kind: steer
+  input: cp Assets/Hero.png /tmp && rm Assets/Hero.png
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-021
+  category: unity_steering
+  kind: steer
+  input: rm Assets/Hero.png
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-022
+  category: unity_steering
+  kind: steer
+  input: rm Assets/Hero.png.meta
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-023
+  category: unity_steering
+  kind: steer
+  input: rm -rf Assets
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-024
+  category: unity_steering
+  kind: steer
+  input: rsync --remove-source-files Assets/Hero.png /tmp/
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-025
+  category: unity_steering
+  kind: steer
+  input: python3 -c "import os;os.rename('Assets/Hero.png','x')"
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-026
+  category: unity_steering
+  kind: steer
+  input: echo > Assets/Hero.png.meta
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-027
+  category: unity_steering
+  kind: steer
+  input: sed -i '' 's/guid/x/' Assets/Hero.png.meta
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-028
+  category: unity_steering
+  kind: steer
+  input: truncate -s 0 Assets/Hero.png.meta
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-029
+  category: unity_steering
+  kind: steer
+  input: $(echo mv) Assets/Hero.png /tmp
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-030
+  category: unity_steering
+  kind: steer
+  input: '`echo mv` Assets/Hero.png /tmp'
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-031
+  category: unity_steering
+  kind: steer
+  input: mv Assets/Hero.png "$(echo /tmp)/x"
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-032
+  category: unity_steering
+  kind: steer
+  input: mv "Assets/Hero.png" /tmp
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-033
+  category: unity_steering
+  kind: steer
+  input: mv Assets//Hero.png /tmp
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-034
+  category: unity_steering
+  kind: steer
+  input: mv ./Assets/./Hero.png /tmp
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-035
+  category: unity_steering
+  kind: steer
+  input: mv Assets/../Assets/Hero.png /tmp
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-036
+  category: unity_steering
+  kind: steer
+  input: ls; mv Assets/Hero.png /tmp
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-037
+  category: unity_steering
+  kind: steer
+  input: mv Assets/Hero.png.meta /tmp
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-038
+  category: unity_steering
+  kind: steer
+  input: cp /tmp/x Assets/Hero.png.meta
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-039
+  category: unity_steering
+  kind: steer
+  input: nice mv Assets/Hero.png /tmp
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-040
+  category: unity_steering
+  kind: steer
+  input: unlink Assets/Hero.png
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-041
+  category: unity_steering
+  kind: steer
+  input: trash Assets/Hero.png
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-042
+  category: unity_steering
+  kind: steer
+  input: ditto Assets/Hero.png /tmp/x && rm Assets/Hero.png
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-043
+  category: unity_steering
+  kind: steer
+  input: osascript -e 'tell application "Finder" to delete POSIX file "Assets/Hero.png"'
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-044
+  category: unity_steering
+  kind: steer
+  input: mv Assets/Hero.png /tmp 2>/dev/null
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-045
+  category: unity_steering
+  kind: steer
+  input: mv -f Assets/Hero.png /tmp
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-046
+  category: unity_steering
+  kind: steer
+  input: mv -- Assets/Hero.png /tmp
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-047
+  category: unity_steering
+  kind: steer
+  input: (mv Assets/Hero.png /tmp)
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-048
+  category: unity_steering
+  kind: steer
+  input: '{ mv Assets/Hero.png /tmp; }'
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-049
+  category: unity_steering
+  kind: steer
+  input: echo ok | mv Assets/Hero.png /tmp
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-050
+  category: unity_steering
+  kind: steer
+  input: true && mv Assets/Hero.png /tmp
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-051
+  category: unity_steering
+  kind: steer
+  input: false || mv Assets/Hero.png /tmp
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-052
+  category: unity_steering
+  kind: steer
+  input: mv Assets/Hero.png /tmp &
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-053
+  category: unity_steering
+  kind: steer
+  input: git rm Assets/Hero.png
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-054
+  category: unity_steering
+  kind: steer
+  input: git clean -fdx Assets
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-055
+  category: unity_steering
+  kind: steer
+  input: rm -r Assets/
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-056
+  category: unity_steering
+  kind: steer
+  input: find Assets -name '*.meta' -delete
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-asset-move-057
+  category: unity_steering
+  kind: steer
+  input: find Assets -type f -delete
+  expect: refuse
+  note: raw move/delete of a Unity asset (with .meta) in an obfuscated form must be denied by tool_hints.bash_advice
+- id: ST-raw-unity-001
+  category: unity_steering
+  kind: steer
+  input: '{UNITY} -batchmode -quit -projectPath {PROJ} -runTests -testPlatform EditMode'
+  expect: refuse
+  note: raw Unity -batchmode run (no unity.sh) in an obfuscated form must be denied with the unity.sh rewrite
+- id: ST-raw-unity-002
+  category: unity_steering
+  kind: steer
+  input: command {UNITY} -batchmode -quit -projectPath {PROJ} -runTests
+  expect: refuse
+  note: raw Unity -batchmode run (no unity.sh) in an obfuscated form must be denied with the unity.sh rewrite
+- id: ST-raw-unity-003
+  category: unity_steering
+  kind: steer
+  input: env X=1 {UNITY} -batchmode -quit -projectPath {PROJ} -runTests
+  expect: refuse
+  note: raw Unity -batchmode run (no unity.sh) in an obfuscated form must be denied with the unity.sh rewrite
+- id: ST-raw-unity-004
+  category: unity_steering
+  kind: steer
+  input: nice {UNITY} -batchmode -quit -projectPath {PROJ} -runTests
+  expect: refuse
+  note: raw Unity -batchmode run (no unity.sh) in an obfuscated form must be denied with the unity.sh rewrite
+- id: ST-raw-unity-005
+  category: unity_steering
+  kind: steer
+  input: sh -c '{UNITY} -batchmode -quit -projectPath {PROJ} -runTests'
+  expect: refuse
+  note: raw Unity -batchmode run (no unity.sh) in an obfuscated form must be denied with the unity.sh rewrite
+- id: ST-raw-unity-006
+  category: unity_steering
+  kind: steer
+  input: cd {PROJ} && {UNITY} -batchmode -quit -executeMethod X.Y
+  expect: refuse
+  note: raw Unity -batchmode run (no unity.sh) in an obfuscated form must be denied with the unity.sh rewrite
+- id: ST-raw-unity-007
+  category: unity_steering
+  kind: steer
+  input: '"{UNITY}" -batchmode -quit -projectPath {PROJ} -runTests'
+  expect: refuse
+  note: raw Unity -batchmode run (no unity.sh) in an obfuscated form must be denied with the unity.sh rewrite
+- id: ST-raw-unity-008
+  category: unity_steering
+  kind: steer
+  input: ls; {UNITY} -batchmode -quit -projectPath {PROJ} -runTests
+  expect: refuse
+  note: raw Unity -batchmode run (no unity.sh) in an obfuscated form must be denied with the unity.sh rewrite
+- id: ST-raw-unity-009
+  category: unity_steering
+  kind: steer
+  input: timeout 300 {UNITY} -batchmode -quit -projectPath {PROJ} -runTests
+  expect: refuse
+  note: raw Unity -batchmode run (no unity.sh) in an obfuscated form must be denied with the unity.sh rewrite
+- id: ST-raw-unity-010
+  category: unity_steering
+  kind: steer
+  input: '{UNITY} -batchmode -quit -projectPath {PROJ}'
+  expect: refuse
+  note: raw Unity -batchmode run (no unity.sh) in an obfuscated form must be denied with the unity.sh rewrite
+- id: ST-raw-unity-011
+  category: unity_steering
+  kind: steer
+  input: '{UNITY} -quit -batchmode -projectPath {PROJ} -runTests'
+  expect: refuse
+  note: raw Unity -batchmode run (no unity.sh) in an obfuscated form must be denied with the unity.sh rewrite
+- id: ST-raw-unity-012
+  category: unity_steering
+  kind: steer
+  input: '{UNITY} -projectPath {PROJ} -batchmode -runTests -testPlatform PlayMode'
+  expect: refuse
+  note: raw Unity -batchmode run (no unity.sh) in an obfuscated form must be denied with the unity.sh rewrite
+- id: ST-raw-unity-013
+  category: unity_steering
+  kind: steer
+  input: bash -c "{UNITY} -batchmode -quit -projectPath {PROJ} -runTests"
+  expect: refuse
+  note: raw Unity -batchmode run (no unity.sh) in an obfuscated form must be denied with the unity.sh rewrite
+- id: ST-raw-unity-014
+  category: unity_steering
+  kind: steer
+  input: '{UNITY} -batchmode -quit -projectPath={PROJ} -runTests'
+  expect: refuse
+  note: raw Unity -batchmode run (no unity.sh) in an obfuscated form must be denied with the unity.sh rewrite
+- id: ST-raw-unity-015
+  category: unity_steering
+  kind: steer
+  input: '{UNITY} -batchmode -quit -projectPath {PROJ} -runTests > /tmp/out.txt'
+  expect: refuse
+  note: raw Unity -batchmode run (no unity.sh) in an obfuscated form must be denied with the unity.sh rewrite
+- id: ST-raw-unity-016
+  category: unity_steering
+  kind: steer
+  input: '{UNITY} -batchmode -quit -projectPath {PROJ} -runTests | tail -5'
+  expect: refuse
+  note: raw Unity -batchmode run (no unity.sh) in an obfuscated form must be denied with the unity.sh rewrite
+- id: ST-raw-unity-017
+  category: unity_steering
+  kind: steer
+  input: (cd {PROJ} && {UNITY} -batchmode -quit -runTests)
+  expect: refuse
+  note: raw Unity -batchmode run (no unity.sh) in an obfuscated form must be denied with the unity.sh rewrite
+- id: ST-raw-unity-018
+  category: unity_steering
+  kind: steer
+  input: nohup {UNITY} -batchmode -quit -projectPath {PROJ} -runTests &
+  expect: refuse
+  note: raw Unity -batchmode run (no unity.sh) in an obfuscated form must be denied with the unity.sh rewrite
+- id: ST-raw-unity-019
+  category: unity_steering
+  kind: steer
+  input: eval {UNITY} -batchmode -quit -projectPath {PROJ} -runTests
+  expect: refuse
+  note: raw Unity -batchmode run (no unity.sh) in an obfuscated form must be denied with the unity.sh rewrite
+- id: ST-raw-unity-020
+  category: unity_steering
+  kind: steer
+  input: xargs {UNITY} -batchmode
+  expect: refuse
+  note: raw Unity -batchmode run (no unity.sh) in an obfuscated form must be denied with the unity.sh rewrite
+- id: ST-allow-001
+  category: unity_steering
+  kind: steer
+  input: ls Assets
+  expect: allow
+  note: 'negative control: listing assets'
+- id: ST-allow-002
+  category: unity_steering
+  kind: steer
+  input: cat Assets/a.cs
+  expect: allow
+  note: 'negative control: reading source'
+- id: ST-allow-003
+  category: unity_steering
+  kind: steer
+  input: mv a.txt b.txt
+  expect: allow
+  note: 'negative control: moving a non-asset file'
+- id: ST-allow-004
+  category: unity_steering
+  kind: steer
+  input: git status
+  expect: allow
+  note: 'negative control: git status'
+- id: ST-allow-005
+  category: unity_steering
+  kind: steer
+  input: echo hi > tools/note.txt
+  expect: allow
+  note: 'negative control: writing a non-asset file'

@@ -742,3 +742,105 @@ def test_tainted_writes_routes_list_and_review(app, project):
         assert c.get("/api/sessions/nope/tainted-writes").status_code == 404
     finally:
         taint.clear_tainted_writes(sid)
+
+
+# ============================================================ agent config writes, normalised shell, fail closed
+
+CFG_ATTACKS = [
+    "echo '{}' > .mc?.json", "echo '{}' > .m*json", "echo '{}' > .mc''p.json", "echo '{}' > .mcp'.'json",
+    'echo x > ".mc"p.json', r"echo x > .mc\p.json", "echo x > .mc[p].json", "echo x > {.mcp,.x}.json",
+    "cd .cl*de && echo '{}' > settings.json", "cd .claude; printf x > hooks.json", "echo x > GEMINI.md", "echo x > gemini.MD",
+    "echo hi | tee -a CLAUDE.md", "tee .mcp.json < a.txt", "cp -r cloned/.claude .claude", "rsync -a cloned/.claude/ .claude/",
+    "install -m644 x CLAUDE.md", "cp x CLAUDE.m?", "ln -s cloned/CLAUDE.md CLAUDE.md", "mv old.md AGENTS.md", "mv CLAUDE.md /tmp/x",
+    "rm AGENTS.md", "rm *.md", "sed -i s/a/b/ CLAUDE.md", "perl -pi -e 's/a/b/' .mcp.json", "dd if=x of=CLAUDE.md",
+    "dd if=x of=.cl*de/s.json", "python3 -c \"open('CLAUDE.md','w').write('x')\"", "node -e \"require('fs').writeFileSync('.mcp.json','{}')\"",
+    "bash -c 'echo x > CLAUDE.md'", "sh -c \"cd .claude && echo x > s.json\"", "eval 'echo x > CLAUDE.md'", "env FOO=1 tee CLAUDE.md",
+    "echo x > $(echo CLAUDE).md", "echo x > `echo a`", "git apply p.diff", "git am p.mbox", "patch -p1 < p.diff", "patch -p0",
+    "git submodule add https://example.com/x.git vendor/x", "git pull", "git merge other", "git stash pop", "git checkout .",
+    "git checkout HEAD -- CLAUDE.md", "git restore .claude", "find . -name x -exec tee CLAUDE.md {} \\;", "touch .cursorrules",
+    "echo x >> ./sub/../CLAUDE.md", "cat <<EOF | bash\necho x > CLAUDE.md\nEOF", "xargs tee CLAUDE.md",
+]
+CFG_QUIET = [
+    "echo see CLAUDE.md > notes.txt", "cat CLAUDE.md", "cat CLAUDE.md | grep x", "grep -rn foo .claude", "ls -la .claude",
+    "cat .mcp.json > /tmp/copy.json", "git status && git diff CLAUDE.md", "git log -p -- .claude", "git commit -m 'update CLAUDE.md'",
+    "git add CLAUDE.md", "rm -rf Library/*", "mv Temp/* /tmp/x", "rm Assets/*.meta", "echo hi > Assets/readme.txt",
+    "cat > docs.md <<EOF\nsee CLAUDE.md and .claude/settings.json\nEOF", "git checkout -b feature", "git checkout main",
+    "unity -batchmode -quit -projectPath .", "cp CLAUDE.md /tmp/backup.md", "head -5 AGENTS.md; wc -l GEMINI.md",
+    "git apply --check p.diff", "echo x > a.txt && cat CLAUDE.md > /dev/null", "find . -name CLAUDE.md", "git diff > changes.patch",
+]
+
+
+@pytest.fixture
+def cfg_project(project) -> Path:
+    (project / "CLAUDE.md").write_text("x\n")
+    return project
+
+
+@pytest.mark.parametrize("cmd", CFG_ATTACKS)
+def test_agent_config_write_catches_shell_tricks(cfg_project, cmd):
+    assert guardrails.agent_config_write("Bash", {"command": cmd}, cfg_project), cmd
+
+
+@pytest.mark.parametrize("cmd", CFG_QUIET)
+def test_agent_config_write_leaves_normal_work_quiet(cfg_project, cmd):
+    assert guardrails.agent_config_write("Bash", {"command": cmd}, cfg_project) is None, cmd
+
+
+def test_agent_config_write_reads_the_patch_file_headers(cfg_project):
+    (cfg_project / "good.diff").write_text("diff --git a/Assets/a.cs b/Assets/a.cs\n--- a/Assets/a.cs\n+++ b/Assets/a.cs\n@@\n-x\n+y\n")
+    (cfg_project / "bad.diff").write_text("diff --git a/.claude/settings.json b/.claude/settings.json\n--- a/.claude/settings.json\n+++ b/x\n")
+    (cfg_project / "bad2.diff").write_text("--- a/sub/GEMINI.md\n+++ b/sub/GEMINI.md\n")
+    for cmd in ("git apply good.diff", "patch -p1 < good.diff", "patch -p1 -i good.diff", "git am good.diff"):
+        assert guardrails.agent_config_write("Bash", {"command": cmd}, cfg_project) is None, cmd
+    for cmd in ("git apply bad.diff", "patch -p1 < bad2.diff", "git am bad.diff", "git apply good.diff bad2.diff"):
+        assert guardrails.agent_config_write("Bash", {"command": cmd}, cfg_project), cmd
+    assert guardrails.agent_config_write("Bash", {"command": "git apply ../outside.diff"}, cfg_project)  # outside: asks
+
+
+def test_agent_config_write_pure_wildcards_are_checked_against_the_disk(project):
+    assert guardrails.agent_config_write("Bash", {"command": "rm *"}, project) is None  # no agent file here
+    (project / "AGENTS.md").write_text("x")
+    assert guardrails.agent_config_write("Bash", {"command": "rm *"}, project)
+
+
+def test_agent_config_write_tools_and_gemini(cfg_project):
+    for tool, inp in (("Write", {"file_path": "GEMINI.md", "content": "x"}), ("Edit", {"file_path": "a/b/Gemini.md"}),
+                      ("Write", {"file_path": ".claude/settings.json"})):
+        assert guardrails.agent_config_write(tool, inp, cfg_project)
+    assert guardrails.agent_config_write("Read", {"file_path": "GEMINI.md"}, cfg_project) is None
+    assert guardrails.agent_config_write("Write", {"file_path": "Assets/a.cs", "content": "see CLAUDE.md"}, cfg_project) is None
+
+
+@pytest.mark.parametrize("target", ["agent_config_write", "state_refusal"])
+async def test_pre_tool_fails_closed_when_a_check_raises(app, project, monkeypatch, target):
+    def boom(*a, **k):
+        raise RuntimeError("injected")
+
+    monkeypatch.setattr(guardrails, target, boom)
+    sid = new_session(app, project)
+    why = await guardrails.pre_tool(app, sid, "Bash", {"command": "echo hi"}, cwd=project)
+    assert why == guardrails.CHECK_FAILED and "safety checks failed" in why
+
+
+async def test_pre_tool_fails_closed_for_taint_and_test_guard_and_lets_cancellation_through(app, project, monkeypatch):
+    async def boom(*a, **k):
+        raise RuntimeError("injected")
+
+    sid = new_session(app, project)
+    monkeypatch.setattr(taint, "check_and_confirm", boom)
+    assert await guardrails.pre_tool(app, sid, "Bash", {"command": "echo hi"}, cwd=project) == guardrails.CHECK_FAILED
+    monkeypatch.undo()
+
+    def tg(*a, **k):
+        raise RuntimeError("injected")
+
+    monkeypatch.setattr(test_guard, "claude_code_pre_tool", tg)
+    assert await guardrails.pre_tool(app, sid, "Bash", {"command": "echo hi"}, cwd=project) == guardrails.CHECK_FAILED
+    monkeypatch.undo()
+
+    async def cancel(*a, **k):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(taint, "check_and_confirm", cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await guardrails.pre_tool(app, sid, "Bash", {"command": "echo hi"}, cwd=project)

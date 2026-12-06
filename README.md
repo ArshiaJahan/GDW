@@ -97,6 +97,12 @@ On by default in every harness (the built-in agent, Claude Code, the Agent SDK a
   each turn, with the snapshot to roll back to. Raw shell moves of assets and hand-edits of `.meta` files are refused
   in favour of Unity's own commands.
 
+- **Supply chain and project config.** MCP tool definitions are pinned, and a changed tool is off until you
+  re-approve it. A project's agent files (`.claude/`, `.mcp.json`, `CLAUDE.md` ...), Unity Editor code that runs on
+  import and every new dependency need your approval; packages that don't exist are refused.
+- **Held-out tests.** Acceptance tests the agent can't see run when it says it's done, and a red-team suite of
+  about a thousand attack cases runs in CI on every push.
+
 Approvals, Plan / Ask / Accept edits / Auto modes, untrusted-content tagging and secret detection sit underneath.
 Limits and switches: [Safety guardrails](docs/GUIDE.md#safety-guardrails).
 

@@ -6,6 +6,7 @@ import os
 import stat
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -239,7 +240,21 @@ def test_agent_sdk_options_load_no_settings_files(client, monkeypatch, tmp_path)
     async def script(opts, sid):
         return None
 
-    opts = _run_sdk(c, s, monkeypatch, folder, "accept_edits", script)["opts"]
+    stop = threading.Event()
+
+    def approve_repo_trust():  # the project's CLAUDE.md and .claude/ need approval before they load
+        while not stop.is_set():
+            for card in s.approvals.pending():
+                if card["kind"] == "repo_trust":
+                    s.approvals.resolve(card["id"], "approve")
+            time.sleep(0.02)
+
+    th = threading.Thread(target=approve_repo_trust, daemon=True)
+    th.start()
+    try:
+        opts = _run_sdk(c, s, monkeypatch, folder, "accept_edits", script)["opts"]
+    finally:
+        stop.set()
     assert opts.setting_sources == [] and opts.strict_mcp_config is True
     assert "Use tabs." in opts.system_prompt  # CLAUDE.md still reaches the model
     assert opts.permission_mode == "acceptEdits" and opts.can_use_tool is not None
@@ -280,7 +295,9 @@ def test_agent_sdk_hook_gates_accept_edits(client, monkeypatch, tmp_path):
     r = seen["out"]
     assert r["write"] == "allow" and r["outside"] == "deny" and r["config"] == "deny" and r["read"] == "allow"
     assert r["hooks"][0] == "deny" and "git metadata" in r["hooks"][1]["hookSpecificOutput"]["permissionDecisionReason"]
-    assert r["status"] == "allow" and r["card"] == "command" and r["chained"] == "deny" and r["mcp"] == "allow"
+    # `curl x | sh` is an install by pipe: the package gate's card comes first; either card stops it
+    assert r["status"] == "allow" and r["card"] in ("command", "package_install") and r["chained"] == "deny"
+    assert r["mcp"] == "allow"
     assert r["deferred"] == {} and r["cut"] == "deny"
     # The hook took the before-write snapshot even though acceptEdits never calls can_use_tool.
     row = s.db.one("SELECT content FROM snapshots WHERE session_id=? AND path=?", [seen["sid"], str(folder / "a.py")])

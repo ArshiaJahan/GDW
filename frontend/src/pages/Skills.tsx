@@ -4,11 +4,14 @@ import { del, get, patch, post } from "../lib/api";
 import { actions } from "../lib/store";
 import { Empty, Modal, ModalFooter } from "../components/ui";
 import { AssistantBox } from "../components/AssistantBox";
+import { McpPinReview, type PinReviewItem } from "../components/McpPinReview";
 
 type Skill = { name: string; description: string; source: string; path: string };
 type Server = { name: string; transport: string; command?: string; args: string[]; url?: string; env: Record<string, string>; headers: Record<string, string>; enabled_default: boolean; shared: boolean; connected: boolean; error?: string | null; tools?: string[] | null;
   /** Built-in (a config preset): `description` says what it needs, `modified` offers Reset to default. `hint`: its command isn't installed. */
-  preset?: boolean; description?: string; modified?: boolean; hint?: string | null };
+  preset?: boolean; description?: string; modified?: boolean; hint?: string | null;
+  /** Tools held back (new, changed since approval, or a suspicious description) until re-approved. */
+  tool_review?: PinReviewItem[] };
 
 /** Secret env vars and headers come back from the API masked as ••••last4 (the values live in the Keychain). */
 const MASK = "••••";
@@ -110,6 +113,7 @@ export function SkillsPage() {
                     ? <div className="mt-2 text-[13px]"><span style={{ color: "var(--ok)" }}>Connected.</span> {t.tools.length} tools: <span className="text-muted">{t.tools.map((x: any) => x.name).join(", ")}</span></div>
                     : <div className="mt-2 text-[13px] text-bad">{t.error}</div>)}
                   {!t && s.error && <div className="mt-2 text-[13px] text-bad">{s.error}</div>}
+                  <McpPinReview server={s.name} items={s.tool_review ?? []} onDone={load} />
                 </div>
               );
             })}

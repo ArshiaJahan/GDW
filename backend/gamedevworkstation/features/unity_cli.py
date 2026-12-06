@@ -688,6 +688,10 @@ class UnityRunner:
         timeout or cancel also end batch-mode Unity left for this project (batch routes only).
         merge: stdout and stderr are one stream (unity.sh); else stdout is the JSON envelope."""
         project = Path(project).expanduser().resolve()
+        from . import unity_autorun  # code that runs by itself when Unity opens the project: ask first
+
+        if why := await unity_autorun.guard_open(self.app, session, project):
+            return CliRun(None, None, started_at=time.time(), argv=argv, error=why)
         kw = dict(sweep=sweep, merge=merge)
         if locked:
             async with self.lock(project):

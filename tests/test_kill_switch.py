@@ -224,8 +224,12 @@ async def test_kill_session_reaches_a_setsid_daemon_by_marker(app):
     s = app.store.create()["id"]
     proc = await _spawn_marked(s, f"{sys.executable} -c '{DAEMON_PY}' tagdaemon30160; sleep 30161")
     app.jobs.procs[app.jobs.start(s, "command", "fake")] = proc
-    await _wait_for("tagdaemon30160", 1)
-    daemon = [p for p in _orphan_pids("tagdaemon30160") if p != proc.pid]
+    daemon: list[int] = []
+    for _ in range(100):  # the shell itself matches too: wait for the double-forked daemon (slow CI runners)
+        daemon = [p for p in _orphan_pids("tagdaemon30160") if p != proc.pid and os.getsid(p) != os.getsid(proc.pid)]
+        if daemon:
+            break
+        await asyncio.sleep(0.1)
     assert daemon, "daemon did not start"
     t = process_table()
     assert t[daemon[0]][1] != proc.pid and os.getsid(daemon[0]) != os.getsid(proc.pid)  # escaped group and session

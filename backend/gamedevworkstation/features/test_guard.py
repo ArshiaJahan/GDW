@@ -969,6 +969,13 @@ _GIT_WRITE_SUBS = frozenset({"checkout", "restore", "rm", "mv", "reset", "clean"
                              "revert", "cherry-pick", "merge", "rebase", "pull", "checkout-index", "update-index",
                              "sparse-checkout", "worktree", "submodule"})
 _COPY_CMDS = frozenset({"cp", "install", "rsync", "ln", "scp"})
+# Tools that take a directory as input/working dir (`pip install -e .`, `Unity -projectPath .`, `npm --prefix .`,
+# `code .`): a directory argument is not a write into it, so an ancestor of protected files doesn't count there.
+# Files named explicitly, and directories given as an output target (-t/--target/-o ...), still do.
+_DIR_ARG_CMDS = frozenset({"pip", "pip3", "uv", "npm", "npx", "pnpm", "yarn", "code", "cursor", "dotnet", "cargo", "go",
+                           "make", "open", "unity", "unity.sh", "unity-editor"})
+_DIR_OUT_FLAGS = frozenset({"-t", "--target", "--target-directory", "-d", "--dest", "--destdir", "--root", "-o",
+                            "--output", "--out", "--outdir", "--output-dir", "--dir", "--directory"})
 _WRAPPERS = frozenset({"sudo", "env", "command", "nohup", "time", "exec", "builtin", "nice", "xargs"})
 
 
@@ -1087,10 +1094,18 @@ def _shell_targets(command: str, cwd: str) -> list[str]:
                 for sub in _subtokens(dest):
                     add(sub, cur)
             continue
-        for a in args:
+        dir_args = base.lower() in _DIR_ARG_CMDS or (re.fullmatch(r"python[\d.]*", base) is not None
+                                                    and args[:2] == ["-m", "pip"])
+        for k, a in enumerate(args):
+            if dir_args and not (k and args[k - 1] in _DIR_OUT_FLAGS) and not a.startswith("-") \
+                    and not a.startswith(_DIR_OUT_FLAGS_EQ) and os.path.isdir(_resolve_tok(a, cur)):
+                continue
             for sub in _subtokens(a):
                 add(sub, cur)
     return list(dict.fromkeys(out))
+
+
+_DIR_OUT_FLAGS_EQ = tuple(f + "=" for f in _DIR_OUT_FLAGS if f.startswith("--"))
 
 
 def _walk_strings(v: Any, key: str, depth: int, out: list[str], text_out: list[str]) -> None:

@@ -31,6 +31,10 @@ jobs:
       - name: Run pytest
         # Live tests hit real provider APIs and skip themselves without keys.
         run: uv run --frozen pytest -q -p no:cacheprovider -m "not live"
+      - name: Red-team regression suite
+        # Data-driven attack corpus (tests/redteam/cases): poisoned content, auto-approval bypasses, decoy encodings.
+        # Fails on any regression; known holes are strict xfails marked "BYPASS:". Offline, a few seconds.
+        run: uv run --frozen pytest -q -p no:cacheprovider tests/redteam
 
   guardrails:
     name: Guardrail suite and eval fingerprint

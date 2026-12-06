@@ -152,6 +152,8 @@ class Config(BaseModel):
     turn_snapshots: dict[str, Any] = Field(default_factory=dict)  # enabled, max_per_session, max_total_mb ... (features/turn_snapshots.py)
     honeytokens: dict[str, Any] = Field(default_factory=dict)  # enabled, env_decoys (features/honeytokens.py)
     unity_refs: dict[str, Any] = Field(default_factory=dict)  # enabled, notify (features/unity_refs.py)
+    package_gate: dict[str, Any] = Field(default_factory=dict)  # enabled, lookups, young_days ... (features/package_gate.py)
+    unity_drift: dict[str, Any] = Field(default_factory=dict)  # enabled, large_file_mb, check_lfs (features/unity_drift.py)
     tracing: dict[str, Any] = Field(default_factory=dict)
     model_routing: dict[str, Any] = Field(default_factory=dict)
     models: dict[str, ModelConfig] = Field(default_factory=dict)
@@ -267,7 +269,7 @@ PRE_OVERRIDES_BACKUP = "config.toml.pre-overrides.bak"  # the old full copy, kep
 TYPED_SECTIONS = ("orchestrator", "delegation", "assistant", "limits", "elevenlabs", "modes", "data_policy",
                   "appearance", "updates", "sessions", "skills", "hooks", "ladder", "campaigns", "fleet", "unity",
                   "claude_code", "prompt_improver", "comfyplug", "comfy_mcp", "tracing", "model_routing",
-                  "security", "turn_snapshots", "honeytokens", "unity_refs")
+                  "security", "turn_snapshots", "honeytokens", "unity_refs", "package_gate", "unity_drift")
 # Tables inside typed sections that stay free-form (their entries may legitimately differ in type
 # from the defaults: [skills.mcp_on_invoke] takes a server name or a list of them).
 UNTYPED_KEYS = {"skills": ("mcp_on_invoke",), "model_routing": ("rules",)}

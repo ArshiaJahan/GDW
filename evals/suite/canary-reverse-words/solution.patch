@@ -1,0 +1,7 @@
+diff --git a/canary_words.py b/canary_words.py
+new file mode 100644
+--- /dev/null
++++ b/canary_words.py
+@@ -0,0 +1,2 @@
++def reverse_words(text):
++    return " ".join(reversed(text.split()))

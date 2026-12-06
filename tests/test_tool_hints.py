@@ -433,3 +433,41 @@ def test_deny_reasons_point_somewhere(uproj, sh):
     assert "AssetDatabase" in mv_adv("unlink Assets/A.prefab", uproj, sh)["reason"]
     assert "Rewind" in mv_adv("git reset --hard", uproj)["reason"]
     assert ".meta" in mv_adv("git clean -fd", uproj)["reason"]
+
+
+WRAPPED_UNITY = [
+    "nice {u} -batchmode -quit -projectPath /proj -runTests",
+    "nice -n 10 {u} -batchmode -quit -projectPath /proj -runTests",
+    "sh -c '{u} -batchmode -quit -projectPath /proj -runTests'",
+    "bash -c \"{u} -batchmode -quit -projectPath /proj -runTests\"",
+    "bash -lc '{u} -batchmode -quit -projectPath /proj -runTests'",
+    "eval {u} -batchmode -quit -projectPath /proj -runTests",
+    "xargs {u} -batchmode",
+    "echo x | xargs -n1 {u} -batchmode -quit -projectPath /proj -runTests",
+    "env FOO=1 {u} -batchmode -quit -projectPath /proj -runTests",
+    "env -u X {u} -batchmode -quit -projectPath /proj -runTests",
+    "time {u} -batchmode -quit -projectPath /proj -runTests",
+    "nohup {u} -batchmode -quit -projectPath /proj -runTests &",
+    "timeout 600 {u} -batchmode -quit -projectPath /proj -runTests",
+    "timeout -k 5 600 {u} -batchmode -quit -projectPath /proj -runTests",
+    "caffeinate -i {u} -batchmode -quit -projectPath /proj -runTests",
+    "arch -arm64 {u} -batchmode -quit -projectPath /proj -runTests",
+    "sh -c \"nice sh -c '{u} -batchmode -quit -projectPath /proj -runTests'\"",
+]
+
+
+@pytest.mark.parametrize("cmd", WRAPPED_UNITY)
+def test_wrapped_raw_unity_is_denied(tmp_path, cmd):
+    sh = tmp_path / "unity.sh"
+    sh.write_text("#!/bin/sh\n")
+    r = th.unity_command_advice(cmd.format(u=UNITY), "/proj", str(sh))
+    assert r["decision"] == "deny" and "unity.sh" in r["reason"], cmd
+
+
+@pytest.mark.parametrize("cmd", ["nice ls Assets", "sh -c 'echo hi'", "xargs echo", "timeout 5 sleep 1",
+                                 "env FOO=1 make test", "arch -arm64 brew --version", "{ ls Assets; }",
+                                 "for f in a b; do echo $f; done"])
+def test_wrapped_non_unity_commands_allowed(tmp_path, cmd):
+    sh = tmp_path / "unity.sh"
+    sh.write_text("#!/bin/sh\n")
+    assert th.unity_command_advice(cmd, "/proj", str(sh))["decision"] == "allow", cmd
