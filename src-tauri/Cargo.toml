@@ -1,6 +1,6 @@
 [package]
 name = "gamedevworkstation-app"
-version = "0.8.7"
+version = "0.8.8"
 description = "GameDevWorkstation: personal agent harness"
 edition = "2021"
 rust-version = "1.77"
