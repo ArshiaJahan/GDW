@@ -189,6 +189,34 @@ bug-repro = ["unity"]
 save-safety = ["unity"]
 physics-doctor = ["unity"]
 
+[security]
+# Guardrails against an agent that was misled by outside content or that cheats on tests.
+taint_gate = true                   # after untrusted content (web, MCP reply, subagent report, files outside the project) ask before anything that sends data out, even in Auto
+scrub_untrusted = true              # remove hidden text (HTML comments, invisible Unicode, terminal escapes) from outside content
+taint_trusted_servers = ["gdw"]     # MCP servers (exact names) whose replies don't count as untrusted
+taint_trust_unity_servers = true    # the built-in "unity" MCP server (and [unity] mcp_server) is trusted too; read-only actions only while tainted
+test_guard = true                   # after each turn, flag weakened tests (dropped asserts, skips, deleted tests, test-only branches)
+harness_protect = "refuse"          # golden screenshots, replays, held-out tests, CI config: "refuse" | "ask"
+harness_protect_globs = []          # extra read-only globs for the agent, added to the built-in ones
+
+[turn_snapshots]
+enabled = true                      # copy the project folder before every agent turn so a turn can be rewound
+include_library = false             # also copy Library/, Temp/, Logs/, obj/, Build*/, node_modules
+max_per_session = 20
+max_total_mb = 5000
+max_file_mb = 50                    # larger files are skipped
+max_files = 200000
+git_metadata = true                 # also save .git metadata (refs, HEAD, config, hooks, small index), never objects; restoring it is opt-in
+git_index_mb = 20                   # a .git/index larger than this is not saved
+
+[honeytokens]
+enabled = true                      # decoy secrets: touching one stops the session
+env_decoys = true                   # fake GDW_* credential variables in agent processes
+
+[unity_refs]
+enabled = true                      # compare Unity .meta / GUID references before and after each turn
+notify = true
+
 [hooks]
 # Checks the app runs at fixed points of a turn (before/after tools, before the agent finishes,
 # around merges). Project and user hook files are ignored until you trust them.

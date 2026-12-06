@@ -1,4 +1,4 @@
-// harness-version: 4
+// harness-version: 5
 // Harness.Headless: batchmode entry points for headless-ops/scripts/unity.sh (Unity 6000.3).
 // (Keep the version line first: GameDevWorkstation reads it to offer upgrades. Edited copies are never overwritten.)
 //   -executeMethod Harness.Headless.HarnessCli.Compile      [-forceRecompile]
@@ -14,6 +14,10 @@
 //                                                           one <guid>.png per prefab under Assets/ (only changed ones unless
 //                                                           -force), rendered in a preview scene: nothing in the project changes.
 //                                                           Also the menu Tools/GameDevWorkstation/Render Prefab Previews.
+//   -executeMethod Harness.Headless.HarnessCli.MoveAsset    -src Assets/A.prefab -dst Assets/B/A.prefab
+//                                                           moves or renames an asset or folder through the AssetDatabase: the .meta moves
+//                                                           with it and the GUID stays, so references keep working. Creates missing
+//                                                           parent folders under Assets/. Several: -src "a;b" -dst "x;y" (same count).
 // Every entry point ends with a deferred EditorApplication.Exit(code): 0 ok, 1 failed, 2 bad arguments/setup.
 // Run them WITHOUT -quit (see Exit). Called from an interactive editor (MCP execute_code) they log but never exit.
 // Progress lines are logged as "[HARNESS] ..." so unity.sh can grep them from the -logFile.
@@ -199,6 +203,73 @@ namespace Harness.Headless
             Say("IMPORT " + (failures.Count == 0 ? "ok" : "fail") + " paths=" + (paths.Count == 0 ? "refresh" : paths.Count.ToString())
                 + " failures=" + failures.Count);
             Exit(failures.Count == 0 ? 0 : 1);
+        }
+
+        // ------------------------------------------------------------------ MoveAsset
+
+        /// <summary>
+        /// Moves/renames assets with AssetDatabase.MoveAsset (the .meta travels with the asset, the GUID is kept).
+        /// -src and -dst are Assets/... or Packages/... paths; give ';'-separated lists of equal length for several.
+        /// Missing parent folders of -dst are created with AssetDatabase.CreateFolder. Each move is validated first
+        /// (ValidateMoveAsset); nothing is moved when any of them is invalid. Exit 1 on failure, 2 on bad arguments.
+        /// </summary>
+        public static void MoveAsset()
+        {
+            var src = HarnessArgs.GetList("src").Select(p => p.Replace('\\', '/').TrimEnd('/')).ToList();
+            var dst = HarnessArgs.GetList("dst").Select(p => p.Replace('\\', '/').TrimEnd('/')).ToList();
+            if (src.Count == 0 || src.Count != dst.Count)
+            {
+                Say("MOVE FAIL need -src and -dst with the same number of paths"); Exit(2); return;
+            }
+            var failures = new List<string>();
+            for (int i = 0; i < src.Count; i++)
+            {
+                if (!(src[i].StartsWith("Assets/") || src[i].StartsWith("Packages/")) ||
+                    !(dst[i].StartsWith("Assets/") || dst[i].StartsWith("Packages/")))
+                    failures.Add(src[i] + " -> " + dst[i] + ": both must be Assets/ or Packages/ paths");
+                else if (string.IsNullOrEmpty(AssetDatabase.AssetPathToGUID(src[i], AssetPathToGUIDOptions.OnlyExistingAssets)))
+                    failures.Add(src[i] + ": not an asset known to the AssetDatabase (no .meta? run import first)");
+                else if (File.Exists(dst[i]) || Directory.Exists(dst[i]))
+                    failures.Add(dst[i] + ": already exists");
+            }
+            if (failures.Count == 0)
+            {
+                try
+                {
+                    for (int i = 0; i < src.Count && failures.Count == 0; i++)
+                    {
+                        EnsureFolder(Path.GetDirectoryName(dst[i]).Replace('\\', '/'));
+                        var err = AssetDatabase.ValidateMoveAsset(src[i], dst[i]);
+                        if (!string.IsNullOrEmpty(err)) failures.Add(src[i] + " -> " + dst[i] + ": " + err);
+                    }
+                    for (int i = 0; i < src.Count && failures.Count == 0; i++)
+                    {
+                        var guid = AssetDatabase.AssetPathToGUID(src[i]);
+                        var err = AssetDatabase.MoveAsset(src[i], dst[i]);
+                        if (!string.IsNullOrEmpty(err)) failures.Add(src[i] + " -> " + dst[i] + ": " + err);
+                        else if (AssetDatabase.AssetPathToGUID(dst[i]) != guid)
+                            failures.Add(dst[i] + ": GUID changed by the move");
+                        else Say("MOVED " + src[i] + " -> " + dst[i] + " guid=" + guid);
+                    }
+                    AssetDatabase.SaveAssets();
+                    AssetDatabase.Refresh();
+                }
+                catch (Exception e)
+                {
+                    failures.Add("exception: " + FirstLine(e.Message));
+                }
+            }
+            foreach (var f in failures.Take(50)) Say("MOVE FAILURE " + f);
+            Say("MOVE " + (failures.Count == 0 ? "ok" : "fail") + " count=" + src.Count + " failures=" + failures.Count);
+            Exit(failures.Count == 0 ? 0 : 1);
+        }
+
+        static void EnsureFolder(string folder)
+        {
+            if (string.IsNullOrEmpty(folder) || AssetDatabase.IsValidFolder(folder)) return;
+            var parent = Path.GetDirectoryName(folder).Replace('\\', '/');
+            EnsureFolder(parent);
+            AssetDatabase.CreateFolder(parent, Path.GetFileName(folder));
         }
 
         // ------------------------------------------------------------------ MenuItem

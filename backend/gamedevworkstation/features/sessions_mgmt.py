@@ -47,6 +47,9 @@ async def purge_session(app: "AppState", sid: str) -> None:
     if (cc := app.extensions.get("claude_code")) is not None:
         await cc.purge_session(sid)
     app.store.delete(sid)
+    from . import guardrails
+
+    await guardrails.forget_session(app, sid)  # snapshots, decoys, per-session guard state
     # Its gate results go with it; campaigns survive, keeping the session in their history (ended).
     app.db.execute("DELETE FROM gate_runs WHERE session_id=?", [sid])
     app.db.execute("UPDATE campaign_sessions SET ended_at=COALESCE(ended_at, ?), end_reason=COALESCE(end_reason, "
@@ -201,6 +204,9 @@ class TrashJanitor:
                 except Exception:  # noqa: BLE001
                     pass
             await cleanup_session(self.app, sid)
+            from . import guardrails
+
+            await guardrails.forget_session(self.app, sid)
         return ids
 
     async def astart(self) -> None:

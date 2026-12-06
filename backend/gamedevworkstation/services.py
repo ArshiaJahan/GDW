@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -17,6 +18,8 @@ from .config import data_dir
 from .core.types import new_id
 from .db import DB, now
 from .events import EventBus
+
+log = logging.getLogger(__name__)
 
 # ------------------------------------------------------------------ environment
 
@@ -198,6 +201,9 @@ class Commands:
 
     def __init__(self, jobs: Jobs, bus: EventBus):
         self.jobs, self.bus = jobs, bus
+        # fn(session id) -> extra environment variables for the commands of that session (decoy secrets,
+        # features/guardrails.env); set by AppState.
+        self.extra_env: Any = None
 
     async def run(self, jid: str, cmd: str, cwd: Path, timeout: int = 120) -> tuple[int, str]:
         code, text, _ = await self.run_exec(jid, shell_argv(cmd, default_shell()), cwd, timeout, display=cmd)
@@ -215,12 +221,18 @@ class Commands:
         sid = j.get("session_id")
         self.bus.publish("terminal.agent_command", {"job_id": jid, "command": display or " ".join(argv),
                                                     "cwd": str(cwd), "kind": j.get("kind")}, sid)
+        if env is None:
+            env = {**os.environ, "TERM": "dumb", "NO_COLOR": "1"}
+            if self.extra_env is not None and sid:
+                try:
+                    env.update(self.extra_env(sid))
+                except Exception:  # noqa: BLE001 — decoys are an extra; the command still runs
+                    log.warning("extra command environment failed", exc_info=True)
         try:
             proc = await asyncio.create_subprocess_exec(
                 *argv, cwd=str(cwd), stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE if capture_stdout else asyncio.subprocess.STDOUT,
-                stdin=asyncio.subprocess.DEVNULL, **NEW_GROUP,
-                env=env if env is not None else {**os.environ, "TERM": "dumb", "NO_COLOR": "1"})
+                stdin=asyncio.subprocess.DEVNULL, **NEW_GROUP, env=env)
         except OSError as e:  # the program or the folder is gone: the job must not stay "running"
             self.jobs.finish(jid, "failed", error=str(e)[:300])
             self.bus.publish("terminal.agent_exit", {"job_id": jid, "exit_code": 127}, sid)

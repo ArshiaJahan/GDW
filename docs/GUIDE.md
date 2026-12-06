@@ -21,6 +21,7 @@ transcription, sound and music. Everything runs locally; the backend listens on 
 - [Sessions](#sessions)
 - [Claude Code sessions](#claude-code-sessions)
 - [Prompt improver](#prompt-improver)
+- [Safety guardrails](#safety-guardrails)
 - [Keyboard shortcuts](#keyboard-shortcuts)
 - [How delegation works](#how-delegation-works)
 - [Built-in skills](#built-in-skills) (and [Record and replay](#record-and-replay), [Unity: MCP or CLI](#unity-mcp-or-cli))
@@ -65,6 +66,7 @@ Every feature at a glance; the sections below have the details. The README lists
 | **ComfyPlug** | Images, image edits, 3D models (GLB), sound and any other ComfyUI workflow, video included, on your own ComfyUI (this machine or another one). The agent's `comfyplug` tool saves each output as an item and looks at the images; `gdw comfyplug` is the same from a terminal. See [ComfyPlug](#comfyplug-comfyui-generation). |
 | **Native shell, local updates** | Tauri v2 app with a frozen FastAPI backend, keys in the macOS Keychain and in-app updates from GitHub Releases or a local folder. |
 | **Prefabs and Gallery** | Browse and edit prefab values with Unity-rendered thumbnails and undo; collect every screenshot, render and imported folder in one grid. The agent can use both. |
+| **Safety guardrails** | A project copy before and after every turn with one-click Rewind, decoy secrets that stop a session when touched, a Stop-everything kill switch, an ask-first gate after untrusted content, a test-weakening guard and a Unity `.meta` reference firewall. See [Safety guardrails](#safety-guardrails). |
 ## Prerequisites
 
 | Tool | Why | Install |
@@ -209,6 +211,9 @@ keep an explicit **Save**.
   (default `true`), `tool_hints` and `unity_steering` (both default `true`, need the hook),
   `max_processes` (default 4), `interrupt_wait_s` (default 5), `tool_watchdog_s` (default 600),
   `turn_close_grace_s` (default 120) and `implicit_wait_s` (default 600). Settings → Claude Code edits it.
+- `[security]`, `[turn_snapshots]`, `[honeytokens]`, `[unity_refs]` the [Safety guardrails](#safety-guardrails):
+  untrusted-content gate and scrubbing, test guard and protected files, project copies before turns, decoy
+  secrets, Unity reference checks.
 - `[data_policy]` which providers may receive files you mark sensitive.
 - `[models."…"]` the model catalog: prices per million tokens, context windows, accepted effort
   levels, how each model expresses "no thinking", and a `display_name` (Opus 5.5, Sonnet 5.5,
@@ -1069,6 +1074,129 @@ as optimistic):
 | Calls / cards per prompt, max | 2 / 3 |
 | Added tokens per prompt, mean / p95 | 3,647 / 5,059 (about half of the output is hidden thinking) |
 | Mean clear overhead | 3,159, above the 2,500 fake-model gate |
+
+## Safety guardrails
+
+Six guardrails protect your project and your secrets from an agent that is misled, careless or tempted to cheat.
+They work in every harness (the built-in loop, Claude Code, the Agent SDK and Codex), with the exceptions listed
+under each one. Each has a switch, and all of them are on by default.
+
+**Codex is different.** Codex runs its own sandboxed tools and reports them only after they ran, so
+GameDevWorkstation cannot stop a Codex tool call: it takes the project copy, refuses turns while halted or tripped,
+puts decoy variables in its environment and checks what Codex reports afterwards (decoys, untrusted content, test
+changes at the end of the turn). The untrusted-content gate, the read-only harness files and the protection of
+GameDevWorkstation's own data folder do not apply to Codex's tools. A new Codex session says so in the chat: "Codex
+runs its own tools; GameDevWorkstation's guardrails can only check them afterwards." Prefer another harness for work
+that needs those guardrails.
+
+**The guardrails' own state is off limits to agents.** In every harness except Codex, file tools and shell commands
+that touch GameDevWorkstation's data folder (snapshots, decoys, `kill_switch.json`, `config.toml`, the database,
+Claude Code session settings) are refused, whether the path is written absolute, with `~` or `$HOME`, with `..`, as a
+glob, through a symlink, or only by its unique names (`turn-snapshots`, `honeytokens/`, `kill_switch.json`). Folders an
+agent legitimately needs (`tool_outputs/`, `jobs/`, `worktrees/`, `media/`, `skills/`, a chat's own work folder) stay
+open; `skills/` is read-only, and `sessions/`, `worktrees/` and the like are open only for the session's own folder, not another session's. Paths are resolved first (symlinks, `..`, `~`, `$HOME`, globs, the shell's current folder), so the form of the path does not matter. The halt and the trip-wire are also stored in the app database, so deleting or corrupting their files does not
+clear them. Limit: a path built at run time (`$(printf ...)`, `cd` to a parent folder and a relative glob, or a script
+the agent wrote earlier) is not visible in the command text; decoys it reads still trip the wire on the output.
+
+### Rewind: a copy of your project before every turn
+
+Before every agent turn GameDevWorkstation saves a copy of your project folder (not `Library/`, `Temp/`, `Logs/`,
+`obj/`, builds or `.git`) in its own data folder, using fast file clones on macOS. It also saves one when a turn ends
+and reuses it as the next turn's copy while nothing changed. A self-woken Claude Code turn (a background task waking
+the agent) rewinds to that end-of-turn copy, so the rewind point always predates the work; changes made between turns
+(a background job, your own edits) are part of that rewind. Files the agent
+deleted, moved or generated with shell commands can be brought back. Open **Rewind** in the side panel to see what
+changed since a turn started and rewind to it. GameDevWorkstation saves the current state first, so a rewind can be
+undone. Files over `max_file_mb` (50 MB, such as FBX, audio and textures) are cloned too on macOS (a clone costs no
+space or time); where clones are not available they are only recorded: the diff shows "large file changed/deleted
+(not restorable)" and a rewind lists them and leaves them alone. If a copy cannot be made (too many files, an
+unreadable folder, a project folder that is your home, Documents or Desktop, or the app's own data folder), the chat
+shows "No snapshot for this turn: <reason>"; the turn still runs, so nothing can be rewound to. Snapshots also save the project's git refs and metadata (HEAD, branches, tags, config, hooks, a small index), never the objects (commits). Restoring them is a separate choice: tick "Also restore git branches and refs" in Rewind (off by default). A restore never deletes refs created after the snapshot, and if `.git/objects` is gone the result says the commits are lost and to run `git fetch`. It keeps the last 20 per session within 5 GB, refuses to rewind while the session runs, and never touches
+your git history.
+
+- **Turn off or tune:** `[turn_snapshots]` (`enabled`, `include_library`, `max_per_session`, `max_total_mb`,
+  `max_file_mb`, `max_files`, `git_metadata`, `git_index_mb`).
+- **Limits:** with `max_total_mb` pruning, big cloned files count at full size. Unsaved changes inside an open Unity Editor are not on disk, so they are not in the copy. Sessions
+  without a project folder have nothing to copy. The first copy of a very large project takes a while.
+
+### Decoy secrets and the Stop-everything button
+
+Each session carries fake credentials (an AWS key, an API key, a GitHub token, a private key) in files and
+variables no real task uses. If an agent reads or sends one, GameDevWorkstation stops that session, kills every
+process it started, shows a red notice, and refuses new turns in that session until you press **Clear** on the
+notice. Decoys are never written to your project, `~/.ssh` or `~/.aws`: they live under the app's data folder
+(`honeytokens/<session>/`), in the private scratch folder of chat-only Claude Code sessions, and in the environment
+of agent processes as fake `GDW_DEPLOY_TOKEN`, `GDW_BACKUP_AWS_*` and `GDW_LEGACY_API_KEY` variables. Your real
+keys are never touched. The check looks for the decoy values (also URL-, base64- and hex-encoded) in tool inputs
+and results, including reversed, rot13, base32 and hex written with separators (`41 4b`, `0x41,0x4b`, `\x41`).
+The decoy variable names themselves (`GDW_DEPLOY_TOKEN` ...) in a tool input trip it too, and so does an environment dump (`env`, `printenv`, `export -p`, `os.environ`) sent to the network, an encoder or a file. Values computed at run time (gzip, `chr()` joins, arithmetic) cannot be seen in a command; what such a command
+prints is checked, and the decoy folder is off limits to agents (see above), so reading it by any path form
+(`~`, `$HOME`, globs, `cd` plus a relative path, `cp -r`) is refused.
+
+**Stop everything** (button in the session header) ends every session, agent, background job and process and
+refuses new turns until you press **Resume** in the red banner; it survives a restart. Every agent process also
+carries a hidden `GDW_SESSION_MARK` variable that identifies its session, so a background process that detached from
+its parent (`(sleep 300 &)`) is still found and ended. Limits: on macOS the environment of system binaries (`/bin/sh`,
+`/bin/sleep`) is not visible, so their orphans are found through their process group or session instead (only one that
+also starts a new session escapes); on Windows there is no environment scan, only the process tree and the processes the
+app registered.
+
+- **Turn off:** `[honeytokens] enabled = false`, or `env_decoys = false` to keep only the files.
+- **Limits:** a bare `env` or `cat *` in a chat-only Claude Code work folder trips the wire by design. Claude Code
+  and Codex report some results only after the fact, so the wire can fire after the agent has seen the decoy
+  (harmless, it is fake). Output scanning is the backstop for encodings the input check cannot decode. Stop everything still ends every process the app tracks.
+
+### Untrusted-content gate
+
+When a turn reads untrusted content (a web page, search results, an MCP server's reply, a subagent's report, files
+outside the project), GameDevWorkstation asks before anything it cannot prove safe for the rest of that turn. Only reads, simple
+in-project edits of non-executable files, Unity compile/tests and read-only git run without a card; scripts and
+Editor code, network commands, installs, `git push`, writes outside the project, subagents, unknown tools and
+untrusted MCP servers ask. Trusted MCP servers are matched by exact name: `gdw`, the built-in `unity` server, the `[unity] mcp_server` name and `[security] taint_trusted_servers`; a name that merely contains "unity" is not trusted. While the turn is tainted, a trusted Unity server may only run read-only actions (reading the console, finding objects, getting or listing); execute, menu, build and package tools ask. Writing code or instruction files (`.cs`, `.asmdef`, scripts, shaders, native libraries, `package.json`, `CLAUDE.md`, `AGENTS.md`, `.mcp.json`, `.env`, `.claude/`, `.github/` ...) asks, and so does running code (Unity, tests, interpreters, `./script`) after source files were written in the same turn. Files written during a tainted turn are remembered for the session: until you press **Mark reviewed** in the side panel (it lists them with **Open diff**), reading them counts as untrusted content and running code asks, in later turns too. This applies in every
+mode, including Auto, the fast path and allowlists, and it resets at your next message. Hidden text (HTML comments,
+invisible Unicode, hidden elements, terminal escapes) is removed from outside content and you see a notice.
+
+- **Turn off:** `[security] taint_gate = false`, `scrub_untrusted = false`, `taint_trust_unity_servers = false`; `taint_trusted_servers` lists MCP
+  servers whose replies don't count as untrusted (default `["gdw"]`).
+- **Limits:** the check errs toward asking: it may ask more than needed after taint, and a command it cannot parse asks. For Claude Code's
+  own tools (WebFetch, Bash, Read ...) GameDevWorkstation cannot rewrite the results the CLI gives the model, so
+  hidden text there is detected and taints the turn, but it is not removed. Results of GameDevWorkstation's own
+  tools and of the built-in loop are scrubbed. `web_search` is not an exit action.
+
+### Test guard
+
+After each turn GameDevWorkstation compares test files, test configuration and game code with the start of the
+turn. If the agent dropped assertions, deleted, skipped or emptied tests, or added test-only branches to game code,
+you see a "Tests were weakened" notice with the diff and the built-in agent is told to undo it or explain. The
+check runs for every tool call, including shell commands and MCP tools (redirects, `cp`/`mv` targets, `git checkout`
+or `rm` of a protected path or folder), and after the turn the changed files are compared with the turn's snapshot, so
+a protected file changed some other way is reported as well. Golden
+screenshots, replay recordings, held-out tests and CI configuration are read-only to the agent (it is refused, or
+asked with `harness_protect = "ask"`). Paths given as `file://` or `unity://path/` URIs, or split into a folder and a name, are checked like plain paths, and a command that writes or deletes through a computed path (variables, substitutions, piped globs) asks you first. Tools that run arbitrary code (Unity `execute_code`) also ask while the project has such protected files. The agent can call `report_suspect_test` instead of editing a test.
+
+- **Turn off or tune:** `[security] test_guard = false`; `harness_protect = "refuse" | "ask"`;
+  `harness_protect_globs` adds read-only paths.
+- **Limits:** a command that builds its target from variables (`$x`) is only caught after the turn, by the comparison
+  with the snapshot (and a computed-path command asks first). C# assertions are detected with patterns, not a parser, so odd formatting can slip through. Files that
+  were already modified before the turn are not blamed. In Claude Code the notice is shown but nothing is reverted
+  automatically: use Rewind.
+
+### Unity reference firewall
+
+A raw shell `mv`, `git mv` or `cp` + `rm` of an asset that has a `.meta` file is refused, because the new GUID would
+break every reference; use `manage_asset` move or `unity.sh exec Harness.Headless.HarnessCli.MoveAsset -src A -dst B`.
+After each Unity turn GameDevWorkstation compares GUID references before and after and posts "Unity references
+broke" when assets lost their `.meta`, got a new GUID or references now dangle. The notice names the snapshot taken
+when the turn started and offers **Open Rewind**.
+
+Deleting a managed asset, its folder or a `.meta` file in the shell (`rm`, `unlink`, `trash`, Finder `osascript`), editing a `.meta` file's `guid` line (`perl -pi`, `awk >`, `mv` over a `.meta`), unpacking an archive into `Assets/` or `Packages/`, a raw `Unity -batchmode` call (use `unity.sh`), and git commands that rewrite the working tree (`git clean -f`, `checkout`/`restore` of a folder, `reset --hard`, `stash -u`) are refused too. Running a script that does moves (`./mover.sh`, `make`, `python tool.py`) is allowed, because its contents cannot be analysed; the turn-end reference check and Rewind are the backstop.
+
+- **Turn off:** `[unity_refs] enabled = false` (or `notify = false`); `[claude_code] unity_steering = false` also
+  turns off the raw-move refusal.
+- **Limits:** moves done by a Python script (`shutil.move`) or `find -exec mv` are not caught by the refusal, but the
+  before/after comparison still reports what broke.
+
+Every guardrail keeps working when `[hooks] enabled = false`.
 
 ## Keyboard shortcuts
 

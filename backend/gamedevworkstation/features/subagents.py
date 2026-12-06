@@ -34,7 +34,7 @@ from ..core.types import ABOVE_HIGH, ChatRequest, Message, TextBlock, ToolSpec, 
 from ..providers.base import (BACKOFF_MAX_S, BACKOFF_START_S, MAX_RATE_RETRIES, ProviderError, backoff_wait,
                               compute_cost)
 from ..usage import BudgetExceeded, UsageScope
-from . import routing_policy, worktrees
+from . import guardrails, routing_policy, worktrees
 from .tracing import bind as bind_span
 from .hookbus import HookEvent, result_notes, run_post_tool, run_pre_tool
 
@@ -598,6 +598,7 @@ class SubagentManager:
         cmd = ["codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", sandbox,
                "-m", sub.model, "-c", f'model_reasoning_effort="{effort}"', "-C", str(sub.worktree), "-"]
         env = dict(os.environ)
+        env.update(guardrails.env(app, sub.session_id))  # decoy secrets + kill-switch session marker
         if key := get_key("openai", sub.profile):
             env["CODEX_API_KEY"] = key  # only on this process; never logged
         self._check_caps(sub)

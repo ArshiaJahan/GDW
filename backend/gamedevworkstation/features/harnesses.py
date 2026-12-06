@@ -25,6 +25,7 @@ from fastapi import APIRouter, FastAPI
 from ..procs import NEW_GROUP
 from ..agent.tools import GIT_WRITE_REFUSED, in_git_metadata
 from .. import egress
+from . import guardrails, taint
 from ..config import get_key, sessions_dir
 from ..core.effort import check_effort
 from ..core.types import (Message, TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock, Usage,
@@ -197,6 +198,10 @@ def make_gate(app: "AppState", session: Callable[[], dict], cwd: Path,
         tool_policy = app.current_tool_policy() if hasattr(app, "current_tool_policy") else None
         if why := policy_refusal(name):
             return why
+        # Untrusted content seen this turn: exit actions (network, push, install, writes outside the project, another
+        # MCP server) ask in every mode, before the Auto classifier, the fast path and the allowlists below.
+        if why := await taint.check_and_confirm(app, sid, name, inp, cwd=cwd):
+            return why
         if name in READ_ONLY_SDK_TOOLS | EDIT_SDK_TOOLS and not inside(target):
             return f"{target} is outside the session folder."
         if name in READ_ONLY_SDK_TOOLS:
@@ -359,7 +364,12 @@ class Harnesses:
                     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                                    "permissionDecisionReason": why}}
                 return {}  # no say: the CLI's own rules, then can_use_tool (which asks), decide
-            # Advice first: a steering deny must not wait on an approval card the gate would raise.
+            # Guardrails first (halt, decoys, taint gate, harness files), then advice: a steering deny must not wait on
+            # an approval card the gate would raise.
+            if why := await guardrails.pre_tool(app, sid, name, data.get("tool_input") or {}, cwd=cwd,
+                                                policy=gate.policy_refusal):
+                return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                               "permissionDecisionReason": why}}
             deny, ctx = tool_advice(app, s, sid, name, data.get("tool_input") or {})
             if deny:
                 return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
@@ -386,7 +396,7 @@ class Harnesses:
         async def prompt_stream() -> AsyncIterator[dict]:
             yield {"type": "user", "message": {"role": "user", "content": prompt}}
 
-        env = {}
+        env = dict(guardrails.env(app, sid))  # decoy secrets (fake variables), never real ones
         profile = app.config.profile_for(s, "anthropic")
         if key := get_key("anthropic", profile):
             env["ANTHROPIC_API_KEY"] = key
@@ -404,6 +414,7 @@ class Harnesses:
             hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[pre_tool_use], timeout=HOOK_TIMEOUT_S,
                                               on_failure="block")]})
         pending_results: list[ToolResultBlock] = []
+        uses: dict[str, tuple[str, dict]] = {}  # tool_use id -> (name, input), for the guardrails' result checks
         run_id = f"main:{sid}"
         check_effort(effort, token, run_id)
         span = start_harness_span(app, "agent_sdk", sid, run_id, s["model"], effort)
@@ -425,6 +436,7 @@ class Harnesses:
                                                         provider="anthropic"))
                         elif isinstance(b, SUse):
                             blocks.append(ToolUseBlock(id=b.id, name=b.name, input=b.input))
+                            uses[b.id] = (b.name, b.input if isinstance(b.input, dict) else {})
                             app.bus.publish("tool.started", {"tool_use_id": b.id, "name": b.name, "input": b.input}, sid)
                     if blocks:
                         app.store.add_message(sid, Message(role="assistant", content=blocks,
@@ -436,6 +448,8 @@ class Harnesses:
                             if path is not None and not b.is_error:
                                 touched.append(path)
                             text = b.content if isinstance(b.content, str) else json.dumps(b.content)[:20000]
+                            if (use := uses.pop(b.tool_use_id, None)) is not None:  # decoy in it? outside content?
+                                guardrails.tool_result(app, sid, use[0], use[1], text, cwd=cwd)
                             pending_results.append(ToolResultBlock.text(b.tool_use_id, text or "(no output)",
                                                                         is_error=bool(b.is_error)))
                             app.bus.publish("tool.finished", {"tool_use_id": b.tool_use_id, "is_error": bool(b.is_error),
@@ -522,7 +536,7 @@ class Harnesses:
     async def _codex_turn(self, s: dict, args: list[str], prompt: str, model: str, effort: str,
                           *, approval_token: str | None = None) -> tuple[int, str | None, str]:
         app, sid = self.app, s["id"]
-        env = dict(os.environ)
+        env = {**os.environ, **guardrails.env(app, sid)}  # + decoy secrets (fake variables)
         profile = app.config.profile_for(s, "openai")
         if key := get_key("openai", profile):
             env["CODEX_API_KEY"] = key
@@ -570,6 +584,7 @@ class Harnesses:
                     app.store.add_message(sid, Message(role="user", meta={"tool_results": True}, content=[
                         ToolResultBlock.text(tid, str(out)[:8000], is_error=item.get("exit_code") not in (None, 0))]))
                     app.jobs.log(jid, f"{name}: {json.dumps(inp)[:200]}\n")
+                    guardrails.observed_call(app, sid, name, inp, str(out), cwd=_cwd(s))
                     if item["type"] == "file_change":
                         for ch in item.get("changes") or []:
                             fp = Path(ch.get("path", ""))

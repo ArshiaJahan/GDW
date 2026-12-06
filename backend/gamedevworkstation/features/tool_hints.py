@@ -5,9 +5,19 @@ Pure helpers the Claude Code PreToolUse hook can call (see `pre_tool_advice`):
 - `skill_hint`: what the agent is about to do -> a one-line "load skill X" hint, once per skill per turn.
 - `unity_command_advice`: a raw `Unity -batchmode ...` Bash command -> deny with the exact `unity.sh`
   equivalent (watchdog, RESULT line), or allow with a `--timeout` recommendation when it can't be mapped.
+- `move_advice`: a raw shell `mv` / `git mv` / `cp`+`rm` of an asset under Assets/ (or Packages/) that has a
+  `.meta`, or of a `.meta` itself -> deny with the AssetDatabase.MoveAsset route (unity.sh exec
+  HarnessCli.MoveAsset, or MCP manage_asset move). Moves of files without a `.meta` stay allowed.
+  Also denied: `unlink` / `trash` / `perl -pi` / `awk > ` / `mv t X.meta` on assets and .meta, Finder
+  `osascript` moves/deletes, archive extraction into Assets/Packages, and git commands that rewrite the working
+  tree (`git clean -f`, `checkout`/`restore` of a folder or `.`, `stash -u`, `reset --hard`).
+  NOT analysable, so allowed: running a script that does moves (`./mover.sh`, `make`, `python tool.py`). The
+  turn-end unity_refs reference check plus the turn-snapshot rollback are the backstop for those.
+- `bash_advice`: both of the above for one Bash command (what a non-Claude-Code harness's run_command calls).
 """
 from __future__ import annotations
 
+import glob
 import os
 import re
 import shlex
@@ -280,6 +290,502 @@ def unity_command_advice(command: str, project_dir: str | None, unity_sh_path: s
     return {"decision": "deny", "reason": reason, "rewrite": rewrite}
 
 
+# --------------------------------------------------------------------------- raw asset moves
+
+_SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+_MOVE_METHOD = "Harness.Headless.HarnessCli.MoveAsset"
+
+
+def _path_args(args: list[str]) -> tuple[list[str], str | None]:
+    """(operands, -t target dir) of an mv/cp/rm argument list."""
+    ops: list[str] = []
+    target: str | None = None
+    i, end = 0, False
+    while i < len(args):
+        a = args[i]
+        if end or not a.startswith("-") or a == "-":
+            ops.append(a)
+        elif a == "--":
+            end = True
+        elif a == "-t" and i + 1 < len(args):
+            target = args[i + 1]
+            i += 1
+        elif a.startswith("--target-directory="):
+            target = a.split("=", 1)[1]
+        i += 1
+    return ops, target
+
+
+def _resolve(tok: str, cwd: str | None) -> list[Path]:
+    """A command-line path token as absolute paths (globs expanded). `$VAR` / `$(...)` can't be judged: []."""
+    if "$" in tok or "`" in tok:
+        return []
+    p = os.path.expanduser(tok)
+    if not os.path.isabs(p):
+        if not cwd:
+            return []
+        p = os.path.join(cwd, p)
+    hits = glob.glob(p) if any(c in p for c in "*?[") else [p]
+    return [Path(os.path.normpath(h)) for h in hits]
+
+
+def _rel_in_project(path: Path, project: Path) -> str | None:
+    """`Assets/...` / `Packages/...` posix path of `path` when it lies in those trees of the project, else None."""
+    for cand in (path, Path(os.path.realpath(path))):
+        for root in (project, Path(os.path.realpath(project))):
+            try:
+                rel = cand.relative_to(root)
+            except ValueError:
+                continue
+            parts = rel.parts
+            if parts and parts[0] in ("Assets", "Packages"):
+                return rel.as_posix()
+    return None
+
+
+def _unity_managed(path: Path, project: Path) -> str | None:
+    """Project-relative path when `path` is an asset that has a .meta, or is a .meta file; else None."""
+    rel = _rel_in_project(path, project)
+    if not rel or rel in ("Assets", "Packages"):
+        return None
+    if rel.endswith(".meta"):
+        return rel
+    meta = Path(str(path) + ".meta")
+    return rel if meta.exists() or Path(os.path.realpath(path) + ".meta").exists() else None
+
+
+def _alternative(srcs: list[tuple[str, Path]], dest_rel: str | None, dest_is_dir: bool, sh: str | None,
+                 project: str, rename_only: bool = False) -> str:
+    lines = ["Don't move Unity assets with the shell. A file moved without its .meta gets a NEW GUID and every "
+             "scene/prefab/material that references it breaks; with the editor open the importer can also "
+             "see the file before its .meta. Use the AssetDatabase instead:"]
+    cmds: list[str] = []
+    mcp: list[str] = []
+    for rel, p in srcs:
+        if rel.endswith(".meta"):
+            continue
+        if dest_rel is None:
+            continue
+        dst = dest_rel
+        if dest_is_dir or len(srcs) > 1:
+            dst = f"{dest_rel.rstrip('/')}/{os.path.basename(rel)}"
+        if not dst.startswith(("Assets/", "Packages/")):
+            continue
+        if sh:
+            cmds.append(" ".join(shlex.quote(x) for x in [sh, "--project", project, "exec", _MOVE_METHOD,
+                                                          "-src", rel, "-dst", dst]))
+        action = "rename" if os.path.dirname(rel) == os.path.dirname(dst) else "move"
+        mcp.append(f'manage_asset(action="{action}", path="{rel}", destination="{dst}")')
+    if mcp:
+        lines.append("- Editor open (MCP for Unity): " + "; ".join(mcp))
+    if cmds:
+        lines.append("- Editor closed (batchmode, moves the file AND its .meta, keeps the GUID):")
+        lines += [f"    {c}" for c in cmds]
+        lines.append("  (needs the HarnessCli templates, harness-version 5+: if unity.sh answers needs_harness / missing "
+                     "method, use the `unity` tool with op=install_harness, then retry)")
+    if not (mcp or cmds):
+        lines.append("- `AssetDatabase.MoveAsset(oldPath, newPath)` / `RenameAsset`, "
+                     "or manage_asset(action=\"move\"|\"rename\"|\"delete\"). Never touch a .meta by hand; "
+                     "to restore one use `git checkout -- <file>.meta`.")
+    lines.append("If neither route is available, stop and ask the user to move it in the Project window.")
+    return "\n".join(lines)
+
+
+def _move_segments(command: str, project_dir: str | None, cwd0: str | None, depth: int = 0):
+    """Yield (program, args, cwd) for every simple command; follows `cd` and `sh -c '...'`."""
+    cur = cwd0
+    for seg in _segments(command):
+        i = _command_start(seg)
+        if i < 0:
+            continue
+        prog, args = os.path.basename(seg[i]), seg[i + 1:]
+        if prog == "cd":
+            a = [x for x in args if not x.startswith("-")]
+            if a and a[0] != "-":
+                t = Path(a[0]).expanduser()
+                cur = str(t if t.is_absolute() or not cur else Path(cur) / t)
+            yield "cd", args, cur
+            continue
+        if prog == "eval" and depth < 3:
+            yield prog, args, cur
+            yield from _move_segments(" ".join(args), project_dir, cur, depth + 1)
+            continue
+        if prog in _SHELLS and depth < 3 and ("-c" in args or "<<<" in args):
+            yield prog, args, cur
+            k = args.index("-c") if "-c" in args else args.index("<<<")
+            if k + 1 < len(args):
+                yield from _move_segments(args[k + 1], project_dir, cur, depth + 1)
+            continue
+        if prog == "git":
+            j = 0
+            while j < len(args) and args[j].startswith("-"):
+                j += 2 if args[j] in ("-C", "-c", "--git-dir", "--work-tree") else 1
+            if j < len(args) and args[j] in ("mv", "rm", "clean", "checkout", "restore", "reset", "stash", "switch"):
+                prog, args = "git " + args[j], args[j + 1:]
+            else:
+                continue
+        yield prog, args, cur
+
+
+_TREE_DENY = ("This can delete or regenerate .meta files (and the assets they belong to) across the project; use the "
+              "Rewind / turn snapshot to undo changes, or ask the user. To restore one file, name it: "
+              "`git checkout -- <file>`.")
+
+
+def _pathspec_is_broad(spec: list[str], project: Path, cwd: str | None) -> bool:
+    """No pathspec, `.`, `:/`, or a folder (Assets, Packages, any directory under them)."""
+    if not spec:
+        return True
+    for t in spec:
+        if t in (".", "./", ":/", "*", ":/.", ".."):
+            return True
+        for p in _resolve(t, cwd or str(project)):
+            if p == project or str(p) == os.path.realpath(project):
+                return True
+            rel = _rel_in_project(p, project)
+            if rel in ("Assets", "Packages") or (rel and p.is_dir()):
+                return True
+    return False
+
+
+def _git_tree_advice(sub: str, args: list[str], project: Path, cwd: str | None) -> str | None:
+    """Deny reason for a git command that rewrites the working tree of a Unity project, else None."""
+    rest = args  # arguments after the subcommand
+    flags = [a for a in rest if a.startswith("-") and a != "--"]
+    short = "".join(a[1:] for a in flags if not a.startswith("--"))
+    spec = [a for a in rest if not a.startswith("-")]
+    if "--" in rest:
+        spec = rest[rest.index("--") + 1:]
+    if sub == "reset":
+        if "--hard" in flags:
+            return "`git reset --hard` rewrites the whole working tree. " + _TREE_DENY
+        return None
+    if sub == "stash":
+        if spec[:1] and spec[0] not in ("push", "save"):
+            return None
+        if any(a in ("--include-untracked", "--all") for a in flags) or re.search(r"[ua]", short):
+            return "`git stash -u/-a` removes untracked files, including new .meta files. " + _TREE_DENY
+        return None
+    if sub == "clean":
+        if "--dry-run" in flags or "n" in short:
+            return None
+        if "--force" in flags or "f" in short:
+            if _pathspec_is_broad(spec, project, cwd):
+                return "`git clean -f` deletes untracked files, including new .meta files. " + _TREE_DENY
+        return None
+    if sub in ("checkout", "restore", "switch"):
+        if sub != "restore" and not ("--" in rest or "--force" in flags or "f" in short or spec[:1] == ["."]):
+            return None  # branch switch / `checkout -b`: not a bulk rewrite of this check
+        if sub == "switch":
+            return "`git switch --force` discards local changes. " + _TREE_DENY if ("--force" in flags or "f" in short or "--discard-changes" in flags) else None
+        if sub == "checkout" and ("--force" in flags or "f" in short) and not spec:
+            return "`git checkout -f` discards local changes. " + _TREE_DENY
+        if sub == "restore" and "--staged" in flags and "--worktree" not in flags and "W" not in short:
+            return None
+        if _pathspec_is_broad(spec, project, cwd):
+            return f"`git {sub}` of a whole folder / the project rewrites many files. " + _TREE_DENY
+    return None
+
+
+def _extract_advice(prog: str, args: list[str], project: Path, cwd: str | None) -> str | None:
+    """Deny reason for an archive extraction into Assets/ or Packages/ (overwrites assets and their .meta GUIDs)."""
+    ops = [a for a in args if not a.startswith("-")]
+    dest: str | None = None
+    for i, a in enumerate(args):
+        if prog == "unzip" and a == "-d" and i + 1 < len(args):
+            dest = args[i + 1]
+        elif prog == "unzip" and a.startswith("-d") and len(a) > 2:
+            dest = a[2:]
+        elif prog in ("tar", "bsdtar") and a in ("-C", "--directory") and i + 1 < len(args):
+            dest = args[i + 1]
+        elif prog in ("tar", "bsdtar") and a.startswith("--directory="):
+            dest = a.split("=", 1)[1]
+        elif prog == "7z" and a.startswith("-o"):
+            dest = a[2:]
+        elif prog == "ditto" and a in ("-x", "-xk") and ops:
+            dest = ops[-1]
+    if prog in ("tar", "bsdtar"):
+        extracting = any(a == "--extract" or (a.startswith("-") and not a.startswith("--") and "x" in a) or
+                         (not a.startswith("-") and i == 0 and "x" in a) for i, a in enumerate(args))
+        if not extracting:
+            return None
+    elif prog in ("7z", "7za"):
+        if not args or args[0] not in ("x", "e"):
+            return None
+    elif prog == "ditto" and dest is None:
+        return None
+    if dest is None:
+        dest = "."
+    if "$" in dest or "`" in dest:
+        return None
+    for p in _resolve(dest, cwd or str(project)):
+        rel = _rel_in_project(p, project)
+        if rel is not None or p == project / "Assets" or p == project / "Packages":
+            return ("Extracting an archive into Assets/ or Packages/ overwrites existing assets and their .meta "
+                    "files (GUIDs) behind the AssetDatabase's back. Extract into a temporary folder outside the "
+                    "project, then copy only the new files in (without their .meta) or import a .unitypackage with "
+                    "AssetDatabase.ImportPackage. " + _COARSE_ADVICE)
+    return None
+
+
+def move_advice(command: str, project_dir: str | None, unity_sh_path: str | None = None) -> dict:
+    """Judge one Bash command for raw moves of Unity assets. Returns the same dict as `unity_command_advice`
+    ({"decision", "reason", "rewrite"}). Denied: `mv` / `git mv` of an asset under Assets/ or Packages/ that has a
+    .meta, or of a .meta file; `cp` of a .meta; `cp` of such an asset followed by `rm` of it (a manual move);
+    `rm` of a lone .meta. Everything else (files without a .meta, paths outside Assets/) is allowed."""
+    if not command or not project_dir:
+        return _allow()
+    project = Path(project_dir).expanduser()
+    sh = str(unity_sh_path) if unity_sh_path and Path(unity_sh_path).is_file() else None
+    cp_srcs: list[tuple[str, Path]] = []
+    rm_paths: list[tuple[str, Path]] = []
+    for prog, args, cwd in _move_segments(command, project_dir, project_dir):
+        ops, target = _path_args(args)
+        if prog.startswith("git ") and (why := _git_tree_advice(prog[4:], args, project, cwd)):
+            return _deny(why)
+        if prog in ("mv", "cp", "install") and (dst := (target or (ops[-1] if len(ops) >= 2 else None))) and \
+                dst.endswith(".meta") and (_rel_in_project(Path(os.path.normpath(os.path.join(cwd or str(project), dst))),
+                                                           project) or "$" in dst):
+            return _meta_deny(f"{prog} onto a .meta")
+        if prog == "osascript" and re.search(r"\bFinder\b|System Events", " ".join(args)) and \
+                re.search(r"\b(delete|move|duplicate|trash|set name)\b", " ".join(args), re.I):
+            return _deny("Don't move/delete files through Finder scripting (osascript): it bypasses the AssetDatabase "
+                         "and leaves .meta files behind. " + _COARSE_ADVICE)
+        if prog in ("unzip", "tar", "bsdtar", "ditto", "7z", "7za") and (why := _extract_advice(prog, args, project, cwd)):
+            return _deny(why)
+        if prog in ("unlink", "trash", "srm", "shred"):
+            prog = "rm"
+        if prog in ("mv", "git mv"):
+            if target:
+                srcs_tok, dest_tok = ops, target
+            elif len(ops) >= 2:
+                srcs_tok, dest_tok = ops[:-1], ops[-1]
+            else:
+                continue
+            managed = [(rel, p) for tok in srcs_tok for p in _resolve(tok, cwd)
+                       if (rel := _unity_managed(p, project))]
+            if not managed:
+                continue
+            dest_rel, dest_is_dir = None, dest_tok.endswith("/")
+            for dp in _resolve(dest_tok, cwd)[:1]:
+                dest_rel = _rel_in_project(dp, project)
+                dest_is_dir = dest_is_dir or dp.is_dir()
+            reason = _alternative(managed, dest_rel, dest_is_dir, sh, str(project))
+            if any(r.endswith(".meta") for r, _ in managed):
+                reason = ("Moving or renaming a .meta file by hand detaches it from its asset (new GUID, broken "
+                          "references).\n" + reason)
+            return {"decision": "deny", "reason": reason, "rewrite": None}
+        if prog == "cp":
+            srcs_tok = ops if target else ops[:-1]
+            for tok in srcs_tok:
+                for p in _resolve(tok, cwd):
+                    rel = _unity_managed(p, project)
+                    if rel and rel.endswith(".meta"):
+                        return {"decision": "deny", "reason": "Don't copy a .meta file: the copy has the same GUID as "
+                                "the original (duplicate GUIDs, Unity keeps one at random). Duplicate the asset with "
+                                "manage_asset(action=\"duplicate\") or AssetDatabase.CopyAsset, or copy only the asset "
+                                "(without its .meta) and let Unity create a fresh .meta.", "rewrite": None}
+                    if rel:
+                        cp_srcs.append((rel, p))
+        elif prog in ("rm", "git rm"):
+            for tok in ops:
+                for p in _resolve(tok, cwd):
+                    rel = _rel_in_project(p, project)
+                    if rel and _deletes_unity_content(rel, p, project):
+                        return {"decision": "deny", "reason": _delete_reason(rel, sh, str(project)), "rewrite": None}
+                    if rel:
+                        rm_paths.append((rel, p))
+    for rel, _ in cp_srcs:
+        if any(rel == r or rel.startswith(r.rstrip("/") + "/") for r, _ in rm_paths):
+            return {"decision": "deny", "reason": _alternative([(rel, project / rel)], None, False, sh, str(project)) +
+                    "\n(cp followed by rm is a manual move: the copy has no .meta.)", "rewrite": None}
+    return _coarse_advice(command, project, sh)
+
+
+# --------------------------------------------------------------------------- coarse (catch-all) steering
+
+_ASSET_RX = re.compile(r"(?<![\w.-])(?:Assets|Packages)(?:/|\b)|\.meta\b")
+_INTERP_RX = re.compile(r"^(python[\d.]*|pypy\d*|node(js)?|deno|bun|perl|ruby|php|lua|osascript|swift|pwsh|powershell|"
+                        r"groovy|jshell|tclsh)$")
+_CODE_RX = re.compile(
+    r"shutil\.(move|rmtree|copytree)|os\.(rename|renames|replace|remove|unlink|rmdir|removedirs|system|popen|exec\w*|"
+    r"spawn\w*)|\bsubprocess|\.rename\(|\.unlink\(|\.rmdir\(|\.rmtree\(|\brename(Sync)?\(|\bunlink(Sync)?\b|"
+    r"\brm(Sync|dirSync)\b|child_process|execSync|spawnSync|\bsystem\(|\bexec\(|File\.(rename|delete)|FileUtils|"
+    r"Deno\.(rename|remove)|fs\.(rename|move)|moveSync|\bmv\b|\brm\b|`")
+_META_WRITE_RX = re.compile(r"write|truncate|open\(|\bsed\b|\bsub\(|gsub|replace\(|\bprint\s*>|>>?")
+_DANGER_ARGS = {"mv", "rm", "rename", "unlink", "rmdir", "trash", "rsync", "sh", "bash", "zsh", "dash", "ksh", "eval",
+                "sed", "perl", "ruby", "node", "ditto", "install", "tar", "truncate", "tee", "ln", "dd", "git", "cp"}
+_REDIRECT_META_RX = re.compile(r"(?:>>?|of=)\s*['\"]?[^\s;&|'\"]*\.meta\b")
+_NO_DEL_BASE = ("Assets", "Packages")
+
+_COARSE_ADVICE = ("Move / rename / delete Unity assets only through the AssetDatabase: with the editor open "
+                  "manage_asset(action=\"move\"|\"rename\"|\"delete\", path=..., destination=...); with it closed "
+                  "`unity.sh exec Harness.Headless.HarnessCli.MoveAsset -src <Assets/..> -dst <Assets/..>` (moves the "
+                  "file AND its .meta; for a delete, an Editor method that calls AssetDatabase.DeleteAsset). "
+                  "If this command only touches non-asset files, spell the paths out literally (no variables, "
+                  "$(...), eval, scripts) so it can be checked.")
+
+
+def _is_interp(prog: str) -> bool:
+    return bool(_INTERP_RX.match(prog))
+
+
+def _deletes_unity_content(rel: str, path: Path, project: Path) -> bool:
+    """rm of the Assets/Packages root, a .meta, an asset with a .meta, or a folder holding any .meta."""
+    if rel in _NO_DEL_BASE or rel.endswith(".meta"):
+        return True
+    if Path(str(path) + ".meta").exists() or Path(os.path.realpath(path) + ".meta").exists():
+        return True
+    if path.is_dir():
+        for n, (_r, _d, files) in enumerate(os.walk(path)):
+            if n > 5000 or any(f.endswith(".meta") for f in files):
+                return True
+    return False
+
+
+def _delete_reason(rel: str, sh: str | None, project: str) -> str:
+    return (f"Don't delete Unity assets with the shell ({rel}). The .meta (the GUID) is left behind or goes away "
+            "without the AssetDatabase knowing, and every scene/prefab/material that references the asset breaks. "
+            "Delete through the AssetDatabase: manage_asset(action=\"delete\", path=\"" + rel + "\") with the editor "
+            "open, or `unity.sh exec` an Editor method that calls AssetDatabase.DeleteAsset(\"" + rel + "\") "
+            "(it removes the .meta too). To restore a .meta use `git checkout -- <file>.meta`. If it must go, ask the "
+            "user to delete it in the Project window.")
+
+
+def _deny(reason: str) -> dict:
+    return {"decision": "deny", "reason": reason, "rewrite": None}
+
+
+def _meta_deny(what: str) -> dict:
+    return _deny(f"Don't edit .meta files by hand ({what}): the guid line ties every reference in the project to the "
+                 "asset, and a hand edit (or an overwrite/truncate) breaks them. Change import settings through the "
+                 "editor/AssetDatabase (manage_asset / AssetImporter), and restore a damaged .meta with "
+                 "`git checkout -- <file>.meta`.")
+
+
+def _coarse_advice(command: str, project: Path, sh: str | None) -> dict:
+    """Catch-all for commands that mention Assets/ (or a .meta) AND use some move/rename/delete primitive the exact
+    path logic above could not judge (variables, scripts, find -exec, xargs, eval, rsync --remove-source-files, ...).
+    Conservative by design: the turn-end unity_refs comparison is the real backstop."""
+    if not _ASSET_RX.search(command):
+        return _allow()
+    if _REDIRECT_META_RX.search(command):
+        return _meta_deny("shell redirect into a .meta")
+    cmds = list(_move_segments(command, str(project), str(project)))
+    if not cmds:
+        if re.search(r"\b(mv|rm|rename|unlink)\b", command):
+            return _deny("Can't parse this command and it mentions Unity assets next to a move/delete. " + _COARSE_ADVICE)
+        return _allow()
+    unsure_cd = False
+    ln_seen = False
+    prim_seen = False
+    for prog, args, _cwd in cmds:
+        has_var = any("$" in a or "`" in a for a in args)
+        if "$" in prog or "`" in prog:
+            return _deny("This command runs something indirectly (" + prog + ") next to Unity assets. " + _COARSE_ADVICE)
+        if prog == "cd":
+            unsure_cd = unsure_cd or has_var
+            continue
+        if prog in ("mv", "git mv", "rm", "git rm", "unlink", "rmdir", "trash", "srm", "shred"):
+            prim_seen = True
+            if has_var or unsure_cd:
+                return _deny(f"`{prog}` with variables / substitutions near Unity assets can't be checked "
+                             "(it may move or delete assets and leave their .meta behind). " + _COARSE_ADVICE)
+        elif prog == "rename":
+            return _deny("`rename` near Unity assets: a renamed file without its .meta gets a new GUID. " + _COARSE_ADVICE)
+        elif prog == "git clean" and not any(a == "--dry-run" or (re.match(r"^-[a-zA-Z]+$", a) and "n" in a) for a in args):
+            return _deny("`git clean` deletes untracked files and .meta files under Assets. " + _COARSE_ADVICE)
+        elif prog == "rsync":
+            if any(a.startswith(("--remove", "--delete", "--del", "--move")) for a in args):
+                return _deny("`rsync` that removes source / extra files near Unity assets. " + _COARSE_ADVICE)
+            if any(a.endswith(".meta") for a in args):
+                return _meta_deny("rsync onto a .meta")
+        elif prog == "tar":
+            if any(a.startswith("--remove-files") for a in args):
+                return _deny("`tar --remove-files` deletes the originals. " + _COARSE_ADVICE)
+            if any(a.endswith(".meta") for a in args):
+                return _meta_deny("tar onto a .meta")
+        elif prog in ("ditto", "install", "cp"):
+            if any(a.endswith(".meta") for a in args[-1:]) and prog != "cp":
+                return _meta_deny(f"{prog} onto a .meta")
+            if prog == "cp" and any(a.endswith(".meta") for a in args[-1:]):
+                return _meta_deny("cp onto a .meta")
+        elif prog == "ln":
+            ln_seen = True
+        elif prog in ("find", "xargs", "env", "sudo", "nice", "ionice", "parallel", "watch"):
+            if prog == "find" and any(a in ("-delete",) for a in args):
+                return _deny("`find -delete` near Unity assets. " + _COARSE_ADVICE)
+            bad = [a for a in args if os.path.basename(a) in _DANGER_ARGS or _is_interp(os.path.basename(a))]
+            if bad:
+                return _deny(f"`{prog} ... {bad[0]}` near Unity assets can move/delete/edit assets without their "
+                             ".meta. " + _COARSE_ADVICE)
+        elif prog in ("eval",):
+            if any("$" in a or "`" in a for a in args):
+                return _deny("`eval` of a variable near Unity assets. " + _COARSE_ADVICE)
+        elif prog in _SHELLS:
+            if "<<<" in args or "-c" in args:
+                if has_var:
+                    return _deny("A shell fed a variable near Unity assets. " + _COARSE_ADVICE)
+        elif _is_interp(prog):
+            if _CODE_RX.search(command):
+                return _deny("An inline/heredoc script near Unity assets uses a file move/rename/delete or runs "
+                             "commands. " + _COARSE_ADVICE)
+            if ".meta" in command and _META_WRITE_RX.search(command):
+                return _meta_deny("script writing a .meta")
+            if any(re.match(r"^-[A-Za-z]*i", a) or a.startswith("--in-place") for a in args) and \
+                    any(".meta" in a for a in args):
+                return _meta_deny(f"`{prog} -i` on a .meta")
+        elif prog in ("sed", "perl", "truncate", "tee", "dd", "ed", "ex", "awk", "gawk"):
+            inplace = prog in ("truncate", "tee", "dd", "ed", "ex") or any(
+                re.match(r"^-[A-Za-z]*i", a) or a.startswith(("--in-place", "inplace")) for a in args)
+            if inplace and (any(".meta" in a for a in args) or (has_var and ".meta" in command)):
+                return _meta_deny(f"`{prog}` on a .meta")
+    if ln_seen and prim_seen:
+        return _deny("A symlink next to a move/delete near Unity assets: the move would go through the link and "
+                     "can't be checked. " + _COARSE_ADVICE)
+    return _allow()
+
+
+def meta_edit_advice(tool_name: str, tool_input: dict | None, project_dir: str | None) -> dict:
+    """Write/Edit/MultiEdit of a .meta inside the project: allowed only when the `guid:` line stays identical."""
+    ti = tool_input if isinstance(tool_input, dict) else {}
+    fp = str(ti.get("file_path") or ti.get("path") or "")
+    if not fp.endswith(".meta") or tool_name not in ("Write", "Edit", "MultiEdit", "NotebookEdit") or not project_dir:
+        return _allow()
+    guid_rx = re.compile(r"^\s*guid:\s*(\S*)", re.M)
+
+    def guid(text: str) -> str | None:
+        m = guid_rx.search(text or "")
+        return m.group(1) if m else None
+
+    try:
+        old = Path(fp).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        old = None
+    if tool_name == "Write":
+        new = str(ti.get("content") or "")
+        if old is not None and guid(old) is not None and guid(old) == guid(new):
+            return _allow()
+        return _meta_deny("a Write that creates the .meta or changes/drops its guid")
+    edits = ti.get("edits") if tool_name == "MultiEdit" else [ti]
+    for e in (edits if isinstance(edits, list) else []):
+        o, n = str((e or {}).get("old_string") or ""), str((e or {}).get("new_string") or "")
+        if guid_rx.findall(o) != guid_rx.findall(n):
+            return _meta_deny("an Edit that touches the guid line")
+        if old is not None and guid(old) is not None and "guid" in (o + n) and guid(o) != guid(n):
+            return _meta_deny("an Edit that touches the guid line")
+    return _allow()
+
+
+def bash_advice(command: str, project_dir: str | None, unity_sh_path: str | None) -> dict:
+    """`unity_command_advice` then `move_advice` for one Bash command: the first deny wins."""
+    adv = unity_command_advice(command, project_dir, unity_sh_path)
+    if adv["decision"] == "deny":
+        return adv
+    mv = move_advice(command, project_dir, unity_sh_path)
+    return mv if mv["decision"] == "deny" else adv
+
+
 # --------------------------------------------------------------------------- hook integration
 
 _TURN_STATE: OrderedDict[str, dict] = OrderedDict()  # session id -> {"hinted": set(), "touched": monotonic}
@@ -352,9 +858,18 @@ def pre_tool_advice(app: Any, session: dict, tool_name: str, tool_input: dict | 
         from .unity_bridge import is_unity_project
 
         if is_unity_project(folder):
-            adv = unity_command_advice(str(tool_input.get("command") or ""), str(folder), _unity_sh_for(str(folder)))
+            adv = bash_advice(str(tool_input.get("command") or ""), str(folder), _unity_sh_for(str(folder)))
             out.update(decision=adv["decision"], reason=adv["reason"], rewrite=adv["rewrite"])
             if adv["decision"] == "deny":
+                return out
+
+    if cfg.get("unity_steering", True) and tool_name in ("Write", "Edit", "MultiEdit", "NotebookEdit") and folder:
+        from .unity_bridge import is_unity_project
+
+        if str(tool_input.get("file_path") or "").endswith(".meta") and is_unity_project(folder):
+            adv = meta_edit_advice(tool_name, tool_input, str(folder))
+            if adv["decision"] == "deny":
+                out.update(decision="deny", reason=adv["reason"])
                 return out
 
     if cfg.get("tool_hints", True):

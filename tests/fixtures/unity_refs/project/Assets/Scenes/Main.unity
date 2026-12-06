@@ -1,0 +1,9 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1001 &300
+PrefabInstance:
+  m_SourcePrefab: {fileID: 100, guid: eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee, type: 3}
+--- !u!114 &301
+MonoBehaviour:
+  m_Script: {fileID: 11500000, guid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, type: 3}
+  legacy: {fileID: 11400000, guid: dddddddddddddddddddddddddddddddd, type: 2}

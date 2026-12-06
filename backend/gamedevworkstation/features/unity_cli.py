@@ -706,9 +706,10 @@ class UnityRunner:
         self.busy[str(project)] = {"label": label, "job_id": jid}
         app.bus.publish("unity.job", {"project": str(project), "job_id": jid, "label": label, "running": True}, sid)
         code: int | None = None
+        job_env = cli_env(app.commands.extra_env(sid) if app.commands.extra_env and sid else None)  # + decoys, session marker
         try:
             task = asyncio.ensure_future(app.commands.run_exec(
-                jid, argv, project, watchdog, env=cli_env(), display=shlex.join(argv), capture_stdout=not merge,
+                jid, argv, project, watchdog, env=job_env, display=shlex.join(argv), capture_stdout=not merge,
                 on_start=lambda p: pg.__setitem__("pgid", p.pid)))
             app.jobs.attach(jid, task)
             waiter = asyncio.ensure_future(cancel.wait()) if cancel is not None else None

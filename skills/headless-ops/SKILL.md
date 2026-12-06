@@ -50,6 +50,7 @@ the result says "on a copy of the files on disk (unsaved Editor changes not incl
    $S/unity.sh screenshot --out Logs/harness/screenshots/a.png [--scene Assets/S.unity] [--camera "Main Camera"] \
        [--cam-pos x,y,z] [--cam-rot x,y,z] [--fov 50] [--width 1920 --height 1080]   # one PNG, scene never saved
    $S/unity.sh previews --out .gdw/prefab-previews [--size 128] [--force]   # <guid>.png per prefab, changed ones only
+   $S/unity.sh exec Harness.Headless.HarnessCli.MoveAsset -src Assets/A.prefab -dst Assets/B/A.prefab   # move/rename: .meta + GUID kept
    $S/unity.sh exec <Ns.Class.Method> [-yourArg value ...] [--no-quit]
    ```
    Common flags (anywhere): `--project DIR`, `--timeout SEC` (defaults: compile/menu/screenshot 900, test/import/exec 1800, build 3600),
@@ -69,6 +70,7 @@ the result says "on a copy of the files on disk (unsaved Editor changes not incl
 | import | `-executeMethod …HarnessCli.ImportAssets [-importPaths "a;b"] [-forceReimport]` (StartAssetEditing/StopAssetEditing, checks each path has a GUID and loads, counts logged errors) |
 | build | target: `-buildTarget <osxuniversal\|win64\|webgl\|android\|ios\|linux64> -executeMethod …HarnessCli.Build -out <dir>`; profile: `-activeBuildProfile P -buildProfile P …`; writes `build-report.json` next to the player |
 | exec | `-quit -executeMethod <M> <your args>`; no `-quit` for `Harness.Headless.HarnessCli.*` or with `--no-quit` |
+| move (exec) | `-executeMethod …HarnessCli.MoveAsset -src Assets/A.prefab -dst Assets/B/A.prefab` (needs `// harness-version: 5`; `;`-separated lists for several; creates missing parent folders; `AssetDatabase.ValidateMoveAsset` first, then `MoveAsset`, then checks the GUID is unchanged). Logs `[HARNESS] MOVED a -> b guid=…` / `MOVE FAILURE …`; exit 0 ok, 1 failed, 2 bad args. The only safe way to move assets with the editor closed: a shell `mv` is refused by the harness hooks |
 | menu | `-executeMethod …HarnessCli.MenuItem -menu "Path/To/Item"`: ExecuteMenuItem, then SaveAssets, then a deferred exit (no `-quit`); fails when the item isn't found |
 | screenshot | **no `-nographics`** (rendering needs a GPU), no `-quit`: `-executeMethod …HarnessCli.Screenshot -out <png> [-scene P] [-camera N] [-camPos x,y,z] [-camRot x,y,z] [-camFov f] [-width W -height H] [-timeOfDay text]`. Opens the scene (default: first enabled build scene) with `OpenScene(Single)` and never saves it; renders a temporary HideAndDontSave camera (settings copied from `-camera` or `Camera.main`), or the named camera as it is when no position/rotation is given, to a RenderTexture → `ReadPixels` → `EncodeToPNG`. Prints `[HARNESS] SHOT OK <png> WxH scene=… pos=… rot=… fov=…` and `ARTIFACT: <png>` |
 
@@ -90,6 +92,7 @@ WebGL/iOS use the folder itself) or a full player path. Default `-out` is `<root
 | tests | `run_tests(mode="EditMode"\|"PlayMode", category_names=[…], assembly_names=[…], init_timeout=120000 for PlayMode)` → `get_test_job(job_id, wait_timeout=60, include_failed_tests=true)` until done |
 | import | `refresh_unity(mode="force", scope="assets")` or `manage_asset(action="import", path="Assets/…")` |
 | build | `manage_build(action="build", target="osx", output_path=…, development="true")` or `profile="Assets/…asset"` → poll `manage_build(action="status", job_id=…)` |
+| move/rename | `manage_asset(action="move"|"rename", path="Assets/A.prefab", destination="Assets/B/A.prefab")` |
 | exec | `execute_code` (group scripting_ext); HarnessCli methods log but never exit inside an interactive editor |
 
 ## Rules
@@ -110,6 +113,9 @@ WebGL/iOS use the folder itself) or a full player path. Default `-out` is `<root
   Batchmode cannot switch the active target from code: one target per invocation.
 - Build Profiles must live under `Assets/` (profiles under `Packages/` fail from the CLI, forum report).
 - Logs go to `<root>/Logs/harness/` (git-ignored by Unity's default `.gitignore` for `Logs/`).
+
+- Never `mv`/`git mv`/`cp`+`rm` an asset that has a `.meta` (or a `.meta` itself): it creates a new GUID and breaks every reference.
+  Move with `unity.sh exec Harness.Headless.HarnessCli.MoveAsset -src … -dst …` (editor closed) or `manage_asset(action="move")` (editor open).
 
 ## Failure handling / stop conditions
 - `RESULT: FAIL setup …` (exit 3): fix the setup (install the editor version, add the test framework, install HarnessCli),

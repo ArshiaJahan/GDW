@@ -7,6 +7,8 @@ import { ChangesCard } from "./cards/ChangesCard";
 import { ConnectorsCard, SharedToolsCard } from "./cards/ConnectorsCard";
 import { OutputsCard } from "./cards/OutputsCard";
 import { QualityCard } from "./cards/QualityCard";
+import { TaintedWrites } from "./TaintedWrites";
+import { TurnRewind } from "./TurnRewind";
 import { HARNESS_HINT, harnessName, loginLabel } from "./ClaudeCode";
 import { pickFolder } from "../lib/native";
 import { EffortMeter, fmtDuration, fmtTokens, fmtUsd, isTier, modelLabel, modelName, providerLabel, providerOf, tiersOf, useModelCatalog } from "./ui";
@@ -42,7 +44,14 @@ export function SidePanel() {
       <ConnectorsCard s={session} />
       <SharedToolsCard s={session} />
       <OutputsCard s={session} />
+      {session.folder && <TaintedWrites sessionId={session.id} refreshKey={session.status} />}
       <ChangesCard s={session} />
+      {session.folder && (
+        <Card id="rewind" title="Rewind" defaultOpen={false}>
+          {/* remounts when a turn starts or ends, so the list is fresh */}
+          <TurnRewind key={`${session.id}:${session.status}`} sessionId={session.id} running={session.status === "running"} />
+        </Card>
+      )}
       <BackgroundCard s={session} />
     </aside>
   );

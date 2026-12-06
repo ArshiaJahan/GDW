@@ -394,6 +394,10 @@ async def run_pre_tool(app: "AppState", ctx: ToolContext, name: str, args: dict,
     """Fire pre_tool for one tool call (main loop and subagents). Returns the first block, or None
     to let the call run. A no-op returning None when no pre_tool hook is registered."""
     hooks: HookBus | None = getattr(app, "hooks", None)
+    if hooks is not None and not hooks.enabled():  # [hooks] enabled = false: the safety checks still run
+        from . import guardrails
+
+        return await guardrails.fallback_pre_tool(app, ctx, name, args)
     if hooks is None or not hooks.has("pre_tool"):
         return None
     res = await hooks.fire(HookEvent("pre_tool", ctx, tool=name, args=args, turn=hooks.turn(ctx.session_id),
@@ -406,6 +410,11 @@ async def run_post_tool(app: "AppState", ctx: ToolContext, name: str, args: dict
     """Fire post_tool after a tool ran; notes are appended to the (already finalized) output text,
     outside any untrusted block. Returns `out` itself when there's nothing to add."""
     hooks: HookBus | None = getattr(app, "hooks", None)
+    if hooks is not None and not hooks.enabled():
+        from . import guardrails
+
+        guardrails.fallback_post_tool(app, ctx, name, args, out.text or "")
+        return out
     if hooks is None or not hooks.has("post_tool"):
         return out
     res = await hooks.fire(HookEvent("post_tool", ctx, tool=name, args=args, output=out,

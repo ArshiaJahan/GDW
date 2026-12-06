@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from ..core.effort import EffortApprovalRequired
 from ..core.media import stub_rejected_images
 from ..core.types import ABOVE_HIGH, ChatRequest, Message, TextBlock, ToolUseBlock, Usage, new_id
+from ..features import guardrails
 from ..features.hookbus import HookEvent, TurnState, run_post_tool, run_pre_tool
 from ..features.prompt_improver import inject as pi_inject
 from ..legacy import migrate_project_dir
@@ -179,6 +180,12 @@ class AgentRunner:
         error_kind: str | None = None  # for the turn_end hook event
         error = ""
         try:
+            # Guardrails (features/guardrails.py), for every harness: refuse while halted or after a tripped decoy,
+            # snapshot the project, scan Unity references. They run before the first model call.
+            if why := await guardrails.turn_start(app, sid):
+                outcome = "blocked"
+                self._notice(sid, "blocked", why)
+                return
             outcome = await self._loop(sid)
             ok = True
         except asyncio.CancelledError:
@@ -211,7 +218,7 @@ class AgentRunner:
             if ok and (titler := app.extensions.get("titler")):
                 titler.schedule(sid)  # type: ignore[attr-defined]  # names the session; never blocks
             await self._turn_end(sid, turn, ok, error_kind, error)
-            if outcome not in ("ok", "paused", "prompt_improver_pause", "unknown"):
+            if outcome not in ("ok", "paused", "prompt_improver_pause", "unknown", "blocked"):
                 span.set_attributes({"error.type": outcome})
             span.end(outcome)
 
@@ -219,6 +226,7 @@ class AgentRunner:
         """Fire turn_end (every harness) and drop the turn's state. Never raises; with no
         turn_end hook it awaits nothing."""
         hooks = self.app.hooks
+        await guardrails.turn_end(self.app, sid)  # never raises
         try:
             if hooks.has("turn_end") and (s := self.app.store.get(sid)):
                 ctx = ToolContext(app=self.app, session=s, run_id=f"main:{sid}", role="main")

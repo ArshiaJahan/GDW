@@ -14,6 +14,7 @@ import { GlobalLimitBanner } from "./components/LimitsBanner";
 import { ConfigErrorBanner, EngineStopped, isBackendExit, useBackendExit, type BackendExit } from "./components/SystemNotices";
 import { sessionActions } from "./lib/sessions";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { KillSwitch } from "./components/KillSwitch";
 
 const SHORTCUTS: [string, string][] = [["⌘N", "New session (joins the current session's group)"], ["⌘K", "Search artifacts, media, files and links"], ["⌘,", "Settings"],
   ["⌘J", "Show or hide the terminal"], ["⌘/", "This list"], ["Enter", "Send message"], ["⇧Enter", "New line"],
@@ -164,7 +165,7 @@ export default function App() {
           <Separator className="rh" />
           <Panel id="center" minSize="360px">
             <Group orientation="vertical" className="h-full">
-              <Panel id="main" minSize="160px"><main className="h-full min-h-0 flex flex-col"><ConfigErrorBanner /><GlobalLimitBanner /><div className="flex-1 min-h-0"><ErrorBoundary resetKey={page}><Suspense fallback={<div className="p-6 text-muted">Loading…</div>}>{main}</Suspense></ErrorBoundary></div></main></Panel>
+              <Panel id="main" minSize="160px"><main className="h-full min-h-0 flex flex-col"><KillSwitch variant="banner" /><ConfigErrorBanner /><GlobalLimitBanner /><div className="flex-1 min-h-0"><ErrorBoundary resetKey={page}><Suspense fallback={<div className="p-6 text-muted">Loading…</div>}>{main}</Suspense></ErrorBoundary></div></main></Panel>
               <Separator className="rh" />
               <Panel id="terminal" panelRef={termRef} defaultSize="0px" minSize="120px" collapsible collapsedSize="0px"
                 onResize={(sz) => { const open = sz.inPixels > 2; if (open !== useStore.getState().terminalOpen) useStore.setState({ terminalOpen: open }); }}>

@@ -38,6 +38,24 @@ def _risky_regex(pattern: str) -> bool:
     return False
 
 
+def _unity_command_refusal(ctx: ToolContext, cmd: str) -> str | None:
+    """features/tool_hints steering for the built-in shell tool (Claude Code gets it in its PreToolUse hook):
+    a deny reason for a raw Unity batch run or a raw move of an asset that has a .meta, else None."""
+    folder = ctx.folder
+    if not folder or (getattr(ctx.app.config, "claude_code", None) or {}).get("unity_steering", True) is False:
+        return None
+    try:
+        from ..features import tool_hints
+        from ..features.unity_bridge import is_unity_project
+
+        if not is_unity_project(folder):
+            return None
+        adv = tool_hints.bash_advice(cmd, str(folder), tool_hints._unity_sh_for(str(folder)))
+    except Exception:  # noqa: BLE001 — advice never breaks a command
+        return None
+    return str(adv.get("reason") or "Use the project's unity.sh instead.") if adv.get("decision") == "deny" else None
+
+
 def _is_binary(p: Path) -> bool:
     with open(p, "rb") as f:
         return b"\0" in f.read(SNIFF_BYTES)
@@ -276,6 +294,8 @@ def register_builtin(reg: ToolRegistry) -> None:
         cmd = a["command"]
         if ctx.mode == "plan":
             return ToolOutput("Plan only mode: commands are not run.", is_error=True)
+        if why := _unity_command_refusal(ctx, cmd):  # raw `Unity -batchmode`, raw mv of an asset with a .meta
+            return ToolOutput(why, is_error=True, denied=True)
         # ctx.consented: a hook context's consented command lines (always empty for agents).
         if not (ctx.consented("run_command", cmd) or ctx.app.approvals.allowlisted("run_command", cmd)):
             res = await ctx.app.approvals.ask(ctx.session_id, "command",
@@ -293,3 +313,7 @@ def register_builtin(reg: ToolRegistry) -> None:
         code, out = await coro
         out = out if len(out) <= MAX_CMD_OUT else out[:MAX_CMD_OUT // 2] + "\n…[truncated]…\n" + out[-MAX_CMD_OUT // 2:]
         return ToolOutput(f"exit code {code}\n{out}", is_error=code != 0)
+
+    from ..features import test_guard
+
+    test_guard.register_tool(reg)  # report_suspect_test: say a test is wrong instead of editing it

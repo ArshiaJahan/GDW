@@ -314,11 +314,20 @@ def output_limits(ctx: ToolContext) -> tuple[int, int]:
     return max(chars, 2000), max(images, 0)
 
 
-def wrap_untrusted(text: str, source: str) -> str:
+# [security] scrub_untrusted, kept here because wrap_untrusted has no app (features/guardrails.sync_config).
+SCRUB_UNTRUSTED = True
+
+
+def wrap_untrusted(text: str, source: str, scrub: bool | None = None) -> str:
     """Mark outside content as data: `<untrusted-NONCE source="…">…</untrusted-NONCE>`, with a fresh
     random nonce per call, so the content can't guess (and close) its own block. Anything inside it
     that looks like an untrusted tag (any spacing, slashes, invisible characters, fullwidth or other
-    look-alike `<`) is defanged too."""
+    look-alike `<`) is defanged too. Hidden text (HTML comments, invisible Unicode, hidden elements,
+    terminal escapes) is removed first, at every call site (`scrub` overrides [security] scrub_untrusted)."""
+    if SCRUB_UNTRUSTED if scrub is None else scrub:
+        from ..features.taint import scrub_untrusted
+
+        text = scrub_untrusted(text)[0]
     src = re.sub(r"[\"<>\r\n\u2028\u2029]", "", _INVISIBLE.sub("", source))[:200]
     tag = f"untrusted-{secrets.token_hex(4)}"
     body = UNTRUSTED_TAG.sub(lambda m: "&lt;" + m.group(0)[1:], text)
@@ -392,7 +401,12 @@ def finalize_output(ctx: ToolContext, name: str, out: ToolOutput) -> ToolOutput:
             notes.append(f"[Output cut at {max_chars:,} of {len(full):,} characters.]")
 
     if out.untrusted:
-        text = wrap_untrusted(text, out.untrusted)
+        from ..features import taint
+
+        text, hidden = taint.scrub_output(app, ctx.session_id, text, out.untrusted, tool_name=name)
+        if hidden:  # the model is told too; the user sees it as a notice at the end of the turn
+            notes.append(f"[{hidden}]")
+        text = wrap_untrusted(text, out.untrusted, scrub=False)
     if notes:
         text = text + "\n\n" + "\n".join(notes)
     return ToolOutput(text, is_error=out.is_error, items=items, images=keep, untrusted=out.untrusted, denied=out.denied)

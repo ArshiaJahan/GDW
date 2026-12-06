@@ -17,6 +17,7 @@ const KIND_TITLE: Record<string, string> = {
   mcp_install: "Add this MCP server?",
   skill_install: "Install this skill?",
   hook_trust: "Trust this hook file?",
+  harness_edit: "Edit a protected test or harness file?",
 };
 
 /** Kinds with their own body below; any other kind gets the generic card (payload.subject,
@@ -99,6 +100,7 @@ export function ApprovalCard({ a }: { a: Approval }) {
           <>
             <pre className="font-mono text-[12.5px] bg-sunken rounded px-2 py-1.5 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{p.command}</pre>
             <div className="text-muted">in {p.cwd}</div>
+            {p.reason && <div className="text-warn">{p.taint ? "After untrusted content this turn: " : ""}{p.reason}</div>}
           </>
         )}
         {(a.kind === "edit" || a.kind === "delete") && (
@@ -161,6 +163,7 @@ export function ApprovalCard({ a }: { a: Approval }) {
         {generic && (
           <>
             {KIND_TITLE[a.kind] && p.subject && <div className="font-medium">{p.subject}</div>}
+            {a.kind === "harness_edit" && p.reason && <div className="text-warn">{p.reason}</div>}
             {p.markdown && <div className="prose-ws max-h-96 overflow-auto"><SafeMarkdown text={String(p.markdown)} /></div>}
             {question && !done && (
               <QuestionForm q={question} picked={picked} otherOn={otherOn} note={note} busy={busy}

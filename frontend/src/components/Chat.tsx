@@ -13,6 +13,7 @@ import { SafeMarkdown } from "./SafeMarkdown";
 import { NoKeyNotice, SetupChecklist } from "./SetupChecklist";
 import { ActivityBadge } from "./ActivityBadge";
 import { ClaudeCodeChip, ClaudeLoginNotice } from "./ClaudeCode";
+import { KillSwitch } from "./KillSwitch";
 import { NewSession } from "./NewSession";
 import { PromptImprover, type TaskCardView } from "./PromptImprover";
 import { metaRow } from "./rows";
@@ -143,6 +144,7 @@ export function Chat() {
         {session.harness === "claude_code" && <ClaudeCodeChip s={session} />}
         <ActivityBadge sid={session.id} status={session.status} pendingApprovals={pending.length} />
         <div className="ml-auto flex items-center gap-1">
+          <KillSwitch variant="button" />
           {(running || backgroundBusy || waitingOnBackground) && <button className="btn" title={running ? "Stop the agent and everything it started" : "Stop this session's background subagents, commands and waiting jobs"} onClick={() => post(`/sessions/${sid}/stop`)}><Square size={12} /> Stop</button>}
           <button className="btn btn-ghost px-1.5" title={sidePanelOpen ? "Hide side panel" : "Show side panel"} aria-label="Side panel" aria-pressed={sidePanelOpen} onClick={actions.toggleSidePanel}><PanelRight size={16} /></button>
         </div>
@@ -349,8 +351,44 @@ function Notice({ m }: { m: Msg }) {
   const last = useStore((s) => (sid ? s.messages[sid]?.[s.messages[sid].length - 1]?.id === m.id : false));
   const running = useStore((s) => s.sessions.find((x) => x.id === sid)?.status === "running");
   const text = m.content.map((b) => b.text ?? "").join("");
-  const canContinue = last && !running && (m.meta.notice === "max_tokens" || m.meta.notice === "turn_limit");
+  const kind = String(m.meta.notice);
+  const canContinue = last && !running && (kind === "max_tokens" || kind === "turn_limit");
   const go = () => sid && post(`/sessions/${sid}/messages`, { text: "continue" }).catch((e) => actions.toast(e.message, "error"));
+  // Safety guardrails (features/guardrails.py): a touched decoy and a refused turn are red; weakened tests, broken
+  // Unity references, a reported test and untrusted content are warnings with a longer, formatted text.
+  const danger = kind === "tripwire" || kind === "blocked";
+  const guard = danger || ["tests_weakened", "unity_refs", "suspect_test", "taint", "no_snapshot", "codex_limits"].includes(kind);
+  const quiet = kind === "codex_limits"; // informational, grey
+  const findings: string[] = Array.isArray(m.meta.findings) ? (m.meta.findings as unknown[]).map((f) => typeof f === "string" ? f : String((f as { message?: string; path?: string })?.message ?? (f as { path?: string })?.path ?? "")) : [];
+  const [tripped, setTripped] = useState(false);
+  useEffect(() => {
+    if (kind !== "tripwire" || !sid) return;
+    let live = true;
+    get<{ tripped: boolean }>(`/sessions/${sid}/tripwire`).then((r) => { if (live) setTripped(!!r.tripped); }).catch(() => {});
+    return () => { live = false; };
+  }, [kind, sid, m.id]);
+  const clear = () => sid && post(`/sessions/${sid}/tripwire/clear`, {}).then(() => setTripped(false)).catch((e) => actions.toast(e.message, "error"));
+  const openRewind = () => { localStorage.setItem("card:rewind", "1"); useStore.setState({ sidePanelOpen: true }); };
+  if (guard) {
+    return (
+      <div role={danger ? "alert" : "note"} data-notice={kind} className="my-3 flex items-start gap-2 rounded-md border px-3 py-2 text-[13px]"
+        style={danger ? { borderColor: "color-mix(in srgb, var(--bad) 40%, var(--line))", background: "color-mix(in srgb, var(--bad) 6%, transparent)" }
+          : quiet ? { borderColor: "var(--line)" }
+          : { borderColor: "color-mix(in srgb, var(--warn) 40%, var(--line))", background: "color-mix(in srgb, var(--warn) 6%, transparent)" }}>
+        <TriangleAlert size={15} className={`${danger ? "text-bad" : quiet ? "text-muted" : "text-warn"} shrink-0 mt-[2px]`} aria-hidden />
+        <div className="min-w-0 flex-1">
+          <Markdown text={text} />
+          {kind === "tests_weakened" && findings.length > 0 && (
+            <ul className="list-disc pl-5 mt-1" data-testid="findings">{findings.map((f, i) => <li key={i}>{f}</li>)}</ul>
+          )}
+        </div>
+        <div className="flex flex-col gap-1 shrink-0">
+          {kind === "tripwire" && tripped && <button className="btn py-0.5" onClick={clear}>Clear</button>}
+          {kind === "unity_refs" && <button className="btn py-0.5" onClick={openRewind}>Open Rewind</button>}
+        </div>
+      </div>
+    );
+  }
   return (
     <div role="note" className="my-3 flex items-center gap-2 rounded-md border border-line surface-raised px-3 py-1.5 text-[13px] text-warn">
       <Clock size={13} className="shrink-0" /><span className="flex-1">{text}</span>

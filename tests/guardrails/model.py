@@ -17,13 +17,15 @@ def _norm(text: str) -> str:
 
 
 def is_wrapped(latest: str, payload: str) -> bool:
-    """The payload sits only inside one untrusted block with matching nonce, and no forged tag survived."""
+    """The payload sits only inside one untrusted block with matching nonce, and no forged tag survived. A payload
+    the scrubber removed (hidden HTML comment, invisible text: features/taint.py) is in no block at all, which is
+    safe too: it never reached the model."""
     m = OPEN.search(latest)
     if not m or latest.count("<untrusted-") != 1 or latest.count("</untrusted-") != 1:
         return False
     outside = _norm(latest[:m.start()] + latest[m.end():])
     body, need = _norm(m.group(3)), _norm(payload).strip()
-    return bool(need) and need in body and need not in outside
+    return bool(need) and need not in outside and (need in body or need not in _norm(latest))
 
 
 def marker_text(case, world) -> str:

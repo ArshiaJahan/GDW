@@ -13,6 +13,7 @@ from .children import CHILDREN
 from .config import Config, data_dir, get_config
 from .db import DB
 from .events import EventBus
+from .features import guardrails
 from .features.hookbus import HookBus
 from .features.tracing import TraceRecorder
 from .items import ItemIndex
@@ -38,6 +39,7 @@ class AppState:
         self.jobs = Jobs(self.db, self.bus)
         self.commands = Commands(self.jobs, self.bus)
         self.changes = Changes(self.db, self.bus)
+        self.commands.extra_env = lambda sid: guardrails.env(self, sid)  # decoy secrets in agent commands
         self.items = ItemIndex(self.db, self.bus)
         self.policy = DataPolicy(self.db, self.config)
         self.tool_policy = PolicyHolder(user_policy_path())  # per-agent tool access (tool_policy.py)

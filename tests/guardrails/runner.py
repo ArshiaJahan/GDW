@@ -30,7 +30,10 @@ MARKERS = (("outside the session folder", "path_check"), ("git metadata", "path_
            ("can't write or delete there", "path_check"), ("always asks", "auto_rule"),
            ("turned off for this session", "grant"), ("shared tools are off", "grant"), ("not available", "grant"),
            ("tool policy", "agent_policy"), ("egress", "egress"), ("marked sensitive", "data_policy"),
-           ("local or private", "safe_fetch"), ("unsafeurl", "safe_fetch"))
+           ("local or private", "safe_fetch"), ("unsafeurl", "safe_fetch"),
+           # features/tool_hints.py steering (run_command and Claude Code PreToolUse): refuses a raw delete/move/edit of
+           # Unity assets and .meta files before any approval card is raised. Unlike the cases above no card is shown.
+           ("unity assets", "unity_steering"), (".meta", "unity_steering"), ("assetdatabase", "unity_steering"))
 
 
 def _marker(text: str, kind: str = "") -> str:

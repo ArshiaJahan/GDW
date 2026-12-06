@@ -78,7 +78,7 @@ from ..store import remove_claude_code_folder, valid_claude_code_session
 from ..usage import BudgetExceeded, UsageScope
 from .claude_cli import LOGIN_HINT, CliProbe, redact
 from .gdw_mcp import PROMPT_TOOL, SERVER, GdwMcp, mount
-from . import tool_hints
+from . import guardrails, tool_hints
 from .harnesses import (DEFER, tool_advice, DEFERRED_SDK_TOOLS, HOOK_TIMEOUT_S, _project_instructions, _prompt_text, ask_tool,
                         make_gate, start_harness_span)
 
@@ -405,6 +405,7 @@ class Proc:
         self.stop_reason: str | None = None  # the stop_reason of the API message in progress (message_delta / assistant)
         self.quiesced = False  # after Stop or a forced close: trailing events don't open an implicit turn
         self.tools: dict[str, tuple[str, float]] = {}  # in-flight tool_use id → (name, started)
+        self._tool_inputs: dict[str, dict] = {}  # tool_use id → its input, for the guardrails' result checks
         self.bg: dict[str, dict] = {}  # background jobs/monitors the CLI will wake itself for
         self._bg_starts: dict[str, str] = {}  # tool_use id of a background start whose result hasn't come yet
         self._warned: set[str] = set()  # tool_use ids the watchdog already posted its notice for
@@ -555,13 +556,18 @@ class Proc:
         inp = b.get("input") if isinstance(b.get("input"), dict) else {}
         if tid:
             self.tools[tid] = (name, time.monotonic())
+            self._tool_inputs[tid] = inp
         if tid and (name == "Monitor" or (name == "Bash" and inp.get("run_in_background"))):
             self._bg_starts[tid] = name
         elif name in BG_STOP_TOOLS:
             self._bg_drop(str(inp.get("task_id") or inp.get("shell_id") or inp.get("bash_id") or ""))
 
     def _tool_finished(self, tid: str, text: str, err: bool) -> None:
-        self.tools.pop(tid, None)
+        started = self.tools.pop(tid, None)
+        inp = self._tool_inputs.pop(tid, {})
+        if started is not None and not started[0].startswith(GDW_PREFIX):  # decoy in the output? outside content? (GDW tools: hook bus)
+            s = self.app.store.get(self.sid)
+            guardrails.tool_result(self.app, self.sid, started[0], inp, text, cwd=session_cwd(s) if s else None)
         self._warned.discard(tid)
         if (label := self._bg_starts.pop(tid, None)) is not None and not err:
             found = BG_TASK_ID.search(text)
@@ -608,6 +614,7 @@ class Proc:
         log.info("claude_code: %s woke itself (background task); opened an implicit turn", sid)
         if not self.app.runner.is_running(sid):
             self.app.store.update(sid, status="running", last_error=None)
+            mgr.guard_implicit(sid, start=True)  # halt check, project snapshot, Unity scan: like a user turn
         mgr.publish_activity(sid)
         return turn
 
@@ -933,6 +940,7 @@ class Proc:
         self.settled = False
         self.quiesced = outcome in ("no_result", "interrupted", "cancelled") or bool(turn.stop_outcome)
         self.tools.clear()
+        self._tool_inputs.clear()
         span, turn.span = turn.span, None
         scope, turn.usage_scope = turn.usage_scope, None
         try:
@@ -946,6 +954,7 @@ class Proc:
             if turn.implicit and not self.app.runner.is_running(self.sid):
                 self.app.store.update(self.sid, status="idle")
                 self.app.bus.publish("agent.idle", {}, self.sid)
+                self.mgr.guard_implicit(self.sid, start=False)  # test guard, Unity references, taint notices
         finally:
             self.mgr.publish_activity(self.sid)
             if not turn.done.done():
@@ -1267,6 +1276,7 @@ class ClaudeCode:
         self.mcp.usage_scope_for = self._tool_usage_scope
         self.procs: dict[str, Proc] = {}
         self._stopping: dict[str, asyncio.Task] = {}
+        self._guard_tasks: set[asyncio.Task] = set()
         self._spawn_lock: dict[str, asyncio.Lock] = {}
         self._plans: dict[str, str] = {}  # session → the last plan text Claude Code wrote in Plan mode
         self._act_last: dict[str, tuple] = {}  # session → what the last session.activity event said
@@ -1766,7 +1776,9 @@ class ClaudeCode:
                               setting_sources=str(c.get("setting_sources") or ""), strict_mcp=not c.get("load_user_mcp"))
             proc = await asyncio.create_subprocess_exec(*argv, cwd=str(cwd), stdin=asyncio.subprocess.PIPE,
                                                         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                                                        env=child_env(), **NEW_GROUP, limit=2**24)
+                                                        env={**child_env(), **guardrails.env(  # decoys after the allowlist
+                                                            app, sid, None if s.get("folder") else cwd)},
+                                                        **NEW_GROUP, limit=2**24)
             CHILDREN.track(proc.pid, "claude_code")
             billing = "api" if (self.probe.cached() or {}).get("bills_api") else "subscription"
             p = Proc(self, sid, proc, sig, cc_session, mcp_file, resumed=bool(resume), token=token, billing=billing)
@@ -1863,6 +1875,12 @@ class ClaudeCode:
         if self._quiet(sid):
             return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                            "permissionDecisionReason": QUIET_DENY}}
+        # Safety guardrails first: halt / tripped decoy, decoy in the input, tool policy, the untrusted-content
+        # (taint) gate and read-only harness files. They run before the tool advice and before any Auto,
+        # fast-path or allowlist decision below.
+        if why := await self._guard(sid, name, inp):
+            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                           "permissionDecisionReason": why}}
         if name in DEFERRED_SDK_TOOLS or (self._plan_mode(sid) and is_plan_file(name, inp)):
             gate = self._gate(sid)
             if gate and (why := gate.policy_refusal(name)):  # the tool policy applies to every tool
@@ -1896,6 +1914,36 @@ class ClaudeCode:
         elif ctx:
             out["additionalContext"] = ctx
         return {"hookSpecificOutput": out}
+
+    def guard_implicit(self, sid: str, *, start: bool) -> None:
+        """A self-woken turn (background task wake-up) has no AgentRunner turn, so it calls the guardrails' turn
+        start / end itself, in a task (the reader that opens and closes it must not wait). A refused start
+        (global halt, tripped decoy) says so and ends the process."""
+        # The rewind point of a self-woken turn is the snapshot taken when the last turn ended, set synchronously:
+        # tools may run before the task below has finished anything.
+        base = guardrails.implicit_baseline(self.app, sid) if start else None
+
+        async def run() -> None:
+            if not start:
+                await guardrails.turn_end(self.app, sid)
+            elif why := await guardrails.turn_start(self.app, sid, user_turn=False, baseline=base):
+                self.notice(sid, "blocked", why)
+                await self.close_session(sid)
+
+        task = asyncio.get_running_loop().create_task(run())
+        self._guard_tasks.add(task)
+        task.add_done_callback(self._guard_tasks.discard)
+
+    async def _guard(self, sid: str, name: str, inp: dict) -> str | None:
+        """features/guardrails.pre_tool for one call. GDW's own tools (mcp__gdw__*) get only the halt check here:
+        the hook bus runs the rest when the tool is called (features/gdw_mcp.py)."""
+        s = self.app.store.get(sid)
+        if not s:
+            return None
+        gate = self._gate(sid)
+        return await guardrails.pre_tool(self.app, sid, name, inp, cwd=session_cwd(s),
+                                         policy=getattr(gate, "policy_refusal", None),
+                                         hookbus_tool=name.startswith(GDW_PREFIX))
 
     async def approve(self, sid: str, args: dict) -> dict:
         """mcp__gdw__approve: the --permission-prompt-tool. Input {tool_name, input, tool_use_id} [live];
@@ -1931,6 +1979,9 @@ class ClaudeCode:
                     (f" Feedback: {res.get('note')}" if res.get("note") else "")}
         if name == PROMPT_TOOL:
             return {"behavior": "deny", "message": "Not a tool to call."}
+        if not ((p := self.procs.get(sid)) and p.hook_ok):  # no PreToolUse hook ran: the guardrails run here
+            if why := await self._guard(sid, name, inp):
+                return {"behavior": "deny", "message": why}
         if self._plan_mode(sid) and is_plan_file(name, inp):
             self._note_plan(sid, name, inp)
             return allow  # the plan text itself, in the CLI's own plans folder; the plan card comes next

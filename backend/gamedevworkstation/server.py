@@ -341,6 +341,10 @@ def create_app(token: str, state: AppState | None = None) -> FastAPI:
             raise HTTPException(409, "Agent is still working; stop it or wait.")
         if s["deleted"]:
             raise HTTPException(409, "This session is in Trash. Restore it first.")
+        from .features import kill_switch
+
+        if why := kill_switch.turn_blocked(S, sid):  # the global halt or a tripped decoy: say so up front
+            raise HTTPException(409, why)
         prov_name = S.config.model(s["model"]).provider
         allowed = S.config.data_policy.get("sensitive_allowed", [])
         for a in body.get("attachments", []):
