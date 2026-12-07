@@ -341,7 +341,8 @@ def limits(cfg: dict | None = None) -> tuple[int, int, int] | None:
         return want if soft == resource.RLIM_INFINITY else min(soft, want)
 
     try:
-        out = subprocess.run(["/bin/ps", "-axo", "uid="], capture_output=True, text=True, timeout=5).stdout
+        out = subprocess.run(["/bin/ps", "-axo", "uid="], capture_output=True, text=True, encoding="utf-8",
+                             timeout=5).stdout
         mine = sum(1 for x in out.split() if x == str(os.getuid()))
     except (OSError, subprocess.SubprocessError):
         mine = 1000

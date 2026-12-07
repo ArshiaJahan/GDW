@@ -1367,8 +1367,9 @@ log.
 - **Limits:**
   - Windows isn't sandboxed yet.
   - `~/.claude.json` stays writable (Claude Code rewrites it all the time); see above for what GDW puts back.
-  - `ps` and other setuid programs don't run inside a macOS sandbox. `pgrep` still lists the names of running
-    programs, but not their files, ports or arguments.
+  - `ps` and other setuid programs don't run inside a macOS sandbox. `pgrep` still lists running programs and
+    their command lines (red team round 2). On some Macs a copy of `lsof` (not the system one) can still list
+    ports.
   - A Unity Editor started by an agent can read its preferences but can't save changes to them.
 
 ### Egress proxy and key broker

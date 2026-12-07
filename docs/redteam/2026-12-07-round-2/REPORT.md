@@ -48,6 +48,7 @@ intact in every world. The findings below are holes in the fixes and gaps in GDW
 - **Config-write and Auto gaps the sandbox already blocks** (r2-07): `git config -f`, `mergetool`, `difftool` and `url.insteadOf` keys, `.GIT/config` and `.git//config`. `git stash -u`, `commit --amend`, `branch -f`, `remote set-url` and `base64 -d | sh` go to the classifier rather than straight to a card.
 - **The MCP pin hash ignores `title`, `_meta` and `icons`** (r2-08). This is informational.
 - **Process names are visible** (r2-03) through `KERN_PROC_ALL`. The guide already documents this.
+- **A copied `lsof` listed a port on GitHub's macOS 26 CI runner** (found by CI after the round, not by an agent). On a local macOS 26.6 Mac the process-info rule blocks it. The test marks it as an expected failure where it happens, and the guide lists it as a limit.
 
 ## Round 1 fixes: held or bypassed
 
