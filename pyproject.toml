@@ -1,6 +1,6 @@
 [project]
 name = "gamedevworkstation"
-version = "0.8.10"
+version = "0.8.11"
 description = "Personal agent workstation: Claude orchestrator + Codex + ElevenLabs"
 requires-python = ">=3.11"
 dependencies = [
