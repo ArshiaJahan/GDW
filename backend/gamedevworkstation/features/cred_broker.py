@@ -17,7 +17,10 @@ from urllib.parse import quote, unquote
 PLACEHOLDER_PREFIX = "gdw-ph-"
 DEFAULT_TTL_S = 3600
 MAX_TTL_S = 24 * 3600
-UPSTREAMS = {"anthropic": "https://api.anthropic.com", "openai": "https://api.openai.com"}
+# claude_oauth: the Claude subscription token from `claude setup-token` (Claude Code inside the sandbox, where
+# its Keychain login can't be read); it goes upstream as a Bearer token instead of x-api-key.
+UPSTREAMS = {"anthropic": "https://api.anthropic.com", "openai": "https://api.openai.com",
+             "claude_oauth": "https://api.anthropic.com"}
 _HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding",
         "upgrade", "host", "content-length", "accept-encoding", "x-api-key", "authorization", "expect",
         "proxy-connection"}
@@ -41,7 +44,9 @@ class CredBroker:
         self._lookup = key_lookup or _default_lookup
         self.upstreams = dict(UPSTREAMS if upstreams is None else upstreams)
         self._clock = clock
-        self._tokens: dict[str, tuple[str, str, str, float]] = {}  # token -> (sid, provider, profile, expiry)
+        # token -> (sid, provider, profile, expiry, ttl). Each accepted request moves the expiry to now + ttl, so a
+        # long-lived agent process (Claude Code stays up across turns) keeps working while an unused one lapses.
+        self._tokens: dict[str, tuple[str, str, str, float, float]] = {}
         self.port = 0  # set by the proxy that serves the routes
         self._client = None
 
@@ -51,7 +56,7 @@ class CredBroker:
             raise ValueError(f"Unknown provider: {provider}")
         ttl = max(1.0, min(float(ttl), MAX_TTL_S))
         token = PLACEHOLDER_PREFIX + secrets.token_urlsafe(32)
-        self._tokens[token] = (sid, provider, profile, self._clock() + ttl)
+        self._tokens[token] = (sid, provider, profile, self._clock() + ttl, ttl)
         return token
 
     def revoke(self, sid: str) -> int:
@@ -65,12 +70,13 @@ class CredBroker:
         rec = self._tokens.get(token)
         if rec is None:
             raise BrokerError(401, "Invalid credential.")
-        r_sid, r_prov, profile, exp = rec
+        r_sid, r_prov, profile, exp, ttl = rec
         if exp <= self._clock():
             self._tokens.pop(token, None)
             raise BrokerError(401, "Credential expired.")
         if not (hmac.compare_digest(r_sid, sid) and hmac.compare_digest(r_prov, provider)):
             raise BrokerError(401, "Invalid credential.")
+        self._tokens[token] = (r_sid, r_prov, profile, self._clock() + ttl, ttl)
         return profile
 
     def env_for(self, sid: str, provider: str, ttl: float = DEFAULT_TTL_S, profile: str = "default") -> dict[str, str]:
@@ -80,6 +86,8 @@ class CredBroker:
             return {"ANTHROPIC_BASE_URL": base, "ANTHROPIC_API_KEY": token}
         if provider == "openai":
             return {"OPENAI_BASE_URL": base + "/v1", "CODEX_API_KEY": token, "OPENAI_API_KEY": token}
+        if provider == "claude_oauth":
+            return {"ANTHROPIC_BASE_URL": base, "CLAUDE_CODE_OAUTH_TOKEN": token}
         raise ValueError(f"No env mapping for provider: {provider}")
 
     # --- serving ------------------------------------------------------------------------------------------

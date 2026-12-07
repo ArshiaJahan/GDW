@@ -658,9 +658,9 @@ class SubagentManager:
 
         # sandbox / egress proxy (+ a placeholder instead of the real key) / trash shims; raises LaunchRefused
         launch = agent_launch.prepare(app, sub.session_id, Path(sub.worktree), providers=("openai",),
-                                      have_keys={"openai": bool(key)})
+                                      have_keys={"openai": bool(key)}, read_only=sandbox == "read-only")
         env = launch.apply_env(env)
-        cmd = launch.wrap(cmd)
+        cmd = launch.wrap(agent_launch.codex_args(launch, cmd))
         self._check_caps(sub)
         check_effort(effort, sub.approval_token, sub.id)
         proc = await asyncio.create_subprocess_exec(*cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,

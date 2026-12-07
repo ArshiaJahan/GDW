@@ -368,6 +368,20 @@ def purge(days: int = DEFAULT_RETENTION_DAYS, max_mb: int = DEFAULT_MAX_TRASH_MB
 # ----------------------------------------------------------------------------------------------- shims
 
 
+# zsh startup files for agent shells (ZDOTDIR). Codex runs commands in a login shell (`zsh -lc`), where
+# /etc/zprofile's path_helper and the user's own files rebuild PATH and drop the shims. These read the user's
+# files as usual, then put the shim folder (this folder's parent) first again.
+_ZSH_WRAP = """# GameDevWorkstation: your own {name} runs first, then GDW's trash shims go back to the front of PATH.
+_gdw_own="$ZDOTDIR"
+_gdw_zd="${{GDW_USER_ZDOTDIR:-$HOME}}"
+if [ -r "$_gdw_zd/{name}" ]; then ZDOTDIR="$_gdw_zd"; . "$_gdw_zd/{name}"; export GDW_USER_ZDOTDIR="$ZDOTDIR"; fi
+ZDOTDIR="$_gdw_own"
+export PATH="${{_gdw_own:h}}:$PATH"
+unset _gdw_own _gdw_zd
+"""
+ZSH_FILES = (".zshenv", ".zprofile", ".zshrc", ".zlogin")
+
+
 def ensure_shim_dir() -> Path:
     """Copy the shims into <data dir>/shims with the executable bit (a packaged app may have lost it) and
     return that folder; put it first on PATH for agent processes."""
@@ -380,6 +394,12 @@ def ensure_shim_dir() -> Path:
         if not t.exists() or t.read_bytes() != data:
             t.write_bytes(data)
         t.chmod(0o755)
+    z = dst / "zdotdir"
+    z.mkdir(exist_ok=True)
+    for n in ZSH_FILES:
+        f, text = z / n, _ZSH_WRAP.format(name=n)
+        if not f.exists() or f.read_text(encoding="utf-8") != text:
+            f.write_text(text, encoding="utf-8")
     return dst
 
 
@@ -389,6 +409,11 @@ def shim_env(base_env: dict[str, str] | None, sid: str, roots: Iterable[str | Pa
     env = dict(os.environ if base_env is None else base_env)
     shims = ensure_shim_dir()
     env["PATH"] = str(shims) + os.pathsep + env.get("PATH", "/usr/bin:/bin")
+    if os.name != "nt":
+        user_zd = env.get("ZDOTDIR")
+        if user_zd and Path(user_zd) != shims / "zdotdir":
+            env["GDW_USER_ZDOTDIR"] = user_zd
+        env["ZDOTDIR"] = str(shims / "zdotdir")
     if getattr(sys, "frozen", False):  # bundled app: no .py source and maybe no python3; the backend runs the shim
         env["GDW_TRASH_EXE"] = sys.executable
         env.pop("GDW_TRASH_PY", None)

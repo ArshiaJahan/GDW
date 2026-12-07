@@ -562,9 +562,10 @@ class Harnesses:
         from . import agent_launch
 
         # sandbox / egress proxy (+ a placeholder instead of the real key) / trash shims; raises LaunchRefused
-        launch = agent_launch.prepare(app, sid, _cwd(s), providers=("openai",), have_keys={"openai": bool(key)})
+        launch = agent_launch.prepare(app, sid, _cwd(s), providers=("openai",), have_keys={"openai": bool(key)},
+                                      read_only=agent_launch.codex_read_only(args))
         env = launch.apply_env(env)
-        args = launch.wrap(args)
+        args = launch.wrap(agent_launch.codex_args(launch, args))
         app.usage.check(sid)
         run_id = f"main:{sid}"
         check_effort(effort, approval_token, run_id)

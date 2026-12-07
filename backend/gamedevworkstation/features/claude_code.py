@@ -1791,7 +1791,8 @@ class ClaudeCode:
                               setting_sources=launch_sources[0], strict_mcp=launch_sources[1])
             from . import agent_launch
 
-            launch = agent_launch.prepare(app, sid, cwd)  # sandbox / egress proxy / trash shims; may refuse
+            # sandbox / egress proxy / trash shims; may refuse. In the sandbox: the saved setup-token login.
+            launch = agent_launch.prepare(app, sid, cwd, claude_login=True)
             argv = launch.wrap(argv)
             proc = await asyncio.create_subprocess_exec(*argv, cwd=str(cwd), stdin=asyncio.subprocess.PIPE,
                                                         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -2240,6 +2241,38 @@ def register(app_: FastAPI, api: APIRouter, S: "AppState") -> None:
                                    "setting_sources": c.get("setting_sources", "")},
                 "processes": sum(1 for p in cc.procs.values() if p.alive)}
 
+    @api.get("/claude-code/sandbox-login")
+    async def sandbox_login() -> dict:
+        from ..config import get_key
+        from .agent_launch import CLAUDE_TOKEN_KEY
+
+        tok = get_key(CLAUDE_TOKEN_KEY)
+        return {"saved": bool(tok), "hint": _token_hint(tok) if tok else None,
+                "sandbox": bool((getattr(S.config, "sandbox", None) or {}).get("enabled"))}
+
+    @api.post("/claude-code/sandbox-login")
+    async def save_sandbox_login(body: dict = Body(...)) -> dict:
+        from ..config import set_key
+        from .agent_launch import CLAUDE_TOKEN_KEY
+
+        # A token copied from a terminal often wraps: drop the line breaks and spaces it picks up.
+        tok = re.sub(r"\s+", "", str(body.get("token") or ""))
+        if not re.fullmatch(r"sk-ant-oat\d\d-[A-Za-z0-9_-]{20,}", tok):
+            raise HTTPException(400, "That doesn't look like a token from `claude setup-token` (sk-ant-oat…).")
+        try:
+            set_key(CLAUDE_TOKEN_KEY, "default", tok)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(500, f"Couldn't save to the Keychain: {type(e).__name__}") from e
+        return await sandbox_login()
+
+    @api.delete("/claude-code/sandbox-login")
+    async def remove_sandbox_login() -> dict:
+        from ..config import delete_key
+        from .agent_launch import CLAUDE_TOKEN_KEY
+
+        delete_key(CLAUDE_TOKEN_KEY, "default")
+        return await sandbox_login()
+
     @api.get("/claude-code/sessions/{sid}")
     async def session_info(sid: str) -> dict:
         if not S.store.get(sid):
@@ -2260,3 +2293,6 @@ def register(app_: FastAPI, api: APIRouter, S: "AppState") -> None:
         S.runner.start(sid)
         return {"started": True, "status": st}
 
+
+def _token_hint(tok: str) -> str:
+    return f"{tok[:10]}…{tok[-4:]}"

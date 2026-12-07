@@ -31,6 +31,11 @@ _TOOL_WRITE_FILES = (".claude.json",)  # also matches .claude.json.* temp/lock f
 _ABS_WRITE_DIRS = ("/private/tmp", "/private/var/folders", "/dev", "/Library/Application Support/Unity")
 _DENY_READ_HOME = (
     ".ssh", ".aws", ".gnupg", ".config/gh", ".netrc", ".docker/config.json",
+    ".git-credentials", ".config/git/credentials", ".config/gcloud", ".azure", ".kube", ".pypirc",
+    ".cargo/credentials.toml", ".config/op", ".terraform.d/credentials.tfrc.json",
+    # shell and REPL history: pasted tokens and passwords end up here
+    ".zsh_history", ".bash_history", ".zsh_sessions", ".bash_sessions", ".python_history", ".node_repl_history",
+    ".psql_history", ".mysql_history", ".sqlite_history", ".lesshst",
     "Library/Keychains", "Library/Messages", "Library/Mail",
     "Library/Application Support/Google/Chrome",
     "Library/Application Support/BraveSoftware",
@@ -132,15 +137,17 @@ def build_profile(
     extra_deny_read_home: Iterable[str] | None = None,
     abs_write_dirs: Iterable[str] | None = None,
     deny_read_except: Iterable[tuple[str | os.PathLike, Iterable[str | os.PathLike]]] = (),
+    project_writable: bool = True,
 ) -> str:
-    """Return SBPL text. ``home`` / ``tmpdir`` are overridable for tests."""
+    """Return SBPL text. ``home`` / ``tmpdir`` are overridable for tests. project_writable=False: the project
+    stays readable but not writable (Plan mode)."""
     home_c = _canon(home if home is not None else Path.home())
     proj = _canon(project)
     if proj == "/" or home_c == proj:
         raise SandboxError("refusing a sandbox whose writable root is / or the whole home folder")
     tmp = tmpdir if tmpdir is not None else os.environ.get("TMPDIR")
 
-    w_dirs = [proj] + [_canon(x) for x in writable]
+    w_dirs = ([proj] if project_writable else []) + [_canon(x) for x in writable]
     for x in w_dirs:
         if x == "/" or x == home_c:
             raise SandboxError("refusing writable root '/' or the whole home folder")

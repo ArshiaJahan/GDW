@@ -4,7 +4,8 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const get = vi.hoisted(() => vi.fn(async (_p: string): Promise<any> => null));
-vi.mock("../lib/api", () => ({ api: vi.fn(), del: vi.fn(), get, post: vi.fn() }));
+const post = vi.hoisted(() => vi.fn(async (_p: string, _b?: unknown): Promise<any> => null));
+vi.mock("../lib/api", () => ({ api: vi.fn(), del: vi.fn(), get, post }));
 vi.mock("../lib/store", () => ({ actions: { toast: vi.fn(), refreshState: vi.fn() }, useStore: (sel: (s: any) => unknown) => sel({ pageArgs: {} }) }));
 vi.mock("../components/StorageSettings", () => ({ StorageSettings: () => null }));
 
@@ -185,6 +186,21 @@ describe("ClaudeCodeSection", () => {
     await act(async () => { fireEvent.blur(path); });
     expect(save).toHaveBeenCalledWith({ claude_code: { cli_path: "/usr/local/bin/claude" } }, "CLI path");
     expect(get).toHaveBeenLastCalledWith("/claude-code/status?refresh=1"); // re-checked after the new path
+  });
+
+  it("saves and removes the sandbox login token", async () => {
+    vi.useRealTimers();
+    get.mockImplementation(async (p: string) => (p.startsWith("/claude-code/status") ? STATUS
+      : p === "/claude-code/sandbox-login" ? { saved: false, hint: null, sandbox: true } : null));
+    post.mockImplementation(async () => ({ saved: true, hint: "sk-ant-oat…abcd", sandbox: true }));
+    render(<ClaudeCodeSection st={{ claude_code: {} }} save={vi.fn()} />);
+    await act(async () => {});
+    const input = screen.getByLabelText("Claude setup-token");
+    fireEvent.change(input, { target: { value: "sk-ant-oat01-secret" } });
+    await act(async () => { fireEvent.click(screen.getByText("Save")); });
+    expect(post).toHaveBeenCalledWith("/claude-code/sandbox-login", { token: "sk-ant-oat01-secret" });
+    expect(screen.getByTestId("sandbox-login").textContent).toContain("Token saved");
+    expect(screen.getByTestId("sandbox-login").textContent).not.toContain("secret");
   });
 
   it("says when the CLI is missing", async () => {

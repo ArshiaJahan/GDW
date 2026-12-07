@@ -31,7 +31,10 @@ MODEL_HOSTS = (
     "api.anthropic.com", "console.anthropic.com", "platform.claude.com", "claude.ai", "api.openai.com",
     "auth.openai.com", "chatgpt.com", "*.chatgpt.com",
 )
-DENIED_HOSTS = ("statsig.anthropic.com", "statsig.com", "*.statsig.com", "sentry.io", "*.sentry.io")
+# Telemetry from the agent CLIs: refused quietly instead of raising a card per session (Claude Code's
+# error logs go to Datadog's intake).
+DENIED_HOSTS = ("statsig.anthropic.com", "statsig.com", "*.statsig.com", "sentry.io", "*.sentry.io",
+                "*.datadoghq.com", "*.datadoghq.eu")
 LOOPBACK_NAMES = ("localhost", "ip6-localhost", "ip6-loopback")
 REGISTRY_HOSTS = (  # these always ask; listed so the card can say what they are
     "pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "packages.unity.com", "github.com",
@@ -144,12 +147,12 @@ async def _getaddrinfo(host: str, port: int) -> list[str]:
 
 class EgressProxy:
     def __init__(self, approvals=None, log_path: str | Path | None = None, *, broker: CredBroker | None = None,
-                 comfy_host: str = "", extra_allow: Iterable[str] = (), extra_deny: Iterable[str] = (),
+                 comfy_host: str | None = "", extra_allow: Iterable[str] = (), extra_deny: Iterable[str] = (),
                  ask_timeout: float = 120.0, resolver=None, connector=None):
         self.approvals = approvals
         self.log_path = Path(log_path) if log_path else None
         self.broker = broker or CredBroker()
-        self.comfy_host = comfy_host.strip().lower()
+        self.comfy_host = (comfy_host or "").strip().lower()
         self.extra_allow = tuple(h.lower() for h in extra_allow)
         self.extra_deny = tuple(h.lower() for h in extra_deny)
         self.ask_timeout = ask_timeout

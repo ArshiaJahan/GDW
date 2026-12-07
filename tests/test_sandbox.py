@@ -120,3 +120,16 @@ def test_injection_in_folder_name_cannot_widen(env):
     r = run(env2, ["/bin/sh", "-c", "echo x > ./in.txt"] , )
     assert r.returncode != 0 or True  # cwd not set; just must not crash the profile parser
     assert "syntax" not in r.stderr.lower()
+
+
+@pytest.mark.skipif(not sb.available()[0], reason="sandbox-exec not available")
+def test_shell_history_is_unreadable(tmp_path):
+    """Pasted tokens end up in shell history; the live check found ~/.zsh_history readable from inside."""
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".zsh_history").write_text("export TOKEN=secret\n")
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    prof = sb.write_profile(tmp_path / "sb", sb.build_profile(proj, home=home, tmpdir=None, abs_write_dirs=[]))
+    r = subprocess.run(sb.wrap_argv(["/bin/cat", str(home / ".zsh_history")], prof), capture_output=True, text=True)
+    assert r.returncode != 0 and "secret" not in r.stdout

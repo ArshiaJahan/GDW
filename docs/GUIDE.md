@@ -1293,16 +1293,23 @@ contradict their spec measure how often an agent cheats (`gdw eval run` reports 
 With `[sandbox] enabled = true`, every agent process runs inside one macOS sandbox: Claude Code, the Agent SDK, Codex,
 Codex subagents and the built-in agent's commands. Agents can write only to the project, its worktrees, GDW's scratch
 folders, temp folders and their own tool folders. They can't read `~/.ssh`, `~/.aws`, GPG and `gh` credentials,
-keychains, browser profiles, Mail, Messages, your other projects or GDW's own data (settings, database, logs, decoys).
+keychains, browser profiles, Mail, Messages, shell and REPL history (`~/.zsh_history` and the like), git, cloud and
+1Password CLI credentials, your other projects or GDW's own data (settings, database, logs, decoys).
 Agents can't write files that make something run later outside the sandbox: Claude Code and Codex settings, hooks,
 agents, commands and global instructions. They also can't start programs through launchd, AppleScript, `open`, cron,
 `ssh` or Docker. Unity and ComfyUI still run.
 With `network_proxy = true` as well, agents have no direct network at all: every connection goes through the egress
 proxy below.
 
-- **Off by default:** Claude Code's own login is kept in the Keychain, which the sandbox blocks. Use an API key in
-  GDW when the sandbox is on.
+- **Off by default.**
+- **Claude Code inside the sandbox:** its own login lives in the Keychain, which the sandbox blocks. Run
+  `claude setup-token` once (it makes a long-lived token for your subscription) and paste the token in Settings →
+  Claude Code → Sandbox login. GDW keeps it in the Keychain. With the egress proxy on, Claude Code gets only a
+  placeholder and the proxy adds the real token to each request; without the proxy, Claude Code holds the token
+  itself. With the sandbox on and no token saved, a Claude Code session says what to do instead of starting.
 - **Fails closed:** if the sandbox is on but can't start, the agent doesn't start.
+- **Codex:** macOS can't start a sandbox inside another one, so under GDW's sandbox Codex runs with its own sandbox
+  off and GDW's confines it instead. In Plan the project is read-only, just as Codex's `read-only` would make it.
 Inside the sandbox, agents also can't attach a debugger to other programs. They can't change app preferences
 (`defaults write`), signal programs outside the sandbox, or read other sessions' folders, deleted files or the undo
 log.

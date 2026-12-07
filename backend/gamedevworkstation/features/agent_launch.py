@@ -99,10 +99,14 @@ class Launch:
 
 
 def prepare(app: Any, sid: str | None, cwd: Path | str, *, providers: tuple[str, ...] = (),
-            have_keys: dict[str, bool] | None = None) -> Launch:
+            have_keys: dict[str, bool] | None = None, read_only: bool = False,
+            claude_login: bool = False) -> Launch:
     """Build the launch for one agent process. providers: which model APIs this process calls with a key GDW
     hands it (those keys are replaced by broker placeholders when the proxy is on). have_keys says which of
-    them GDW actually has a key for (no key: nothing to replace)."""
+    them GDW actually has a key for (no key: nothing to replace). read_only: the sandbox lets the agent read the
+    project but not write it or its worktrees (Plan mode). claude_login: this is the claude CLI on the user's
+    subscription; inside the sandbox its Keychain login can't be read, so the saved `claude setup-token` token
+    is used instead (a placeholder when the key broker is on)."""
     cwd = Path(cwd)
     roots = [str(cwd)]
     if sid:
@@ -122,7 +126,7 @@ def prepare(app: Any, sid: str | None, cwd: Path | str, *, providers: tuple[str,
                                   item_max_mb=int(tcfg.get("item_max_mb") or trash.DEFAULT_ITEM_MAX_MB))
             shim_dir = senv.pop("PATH", "").split(os.pathsep)[0]
             lc.path_prefix = shim_dir or None
-            lc.env_add.update({k: v for k, v in senv.items() if k.startswith("GDW_")})
+            lc.env_add.update({k: v for k, v in senv.items() if k.startswith("GDW_") or k == "ZDOTDIR"})
         except Exception:  # noqa: BLE001 — deletes then aren't recoverable, but the bypass check still applies
             log.warning("trash shims unavailable", exc_info=True)
 
@@ -143,6 +147,8 @@ def prepare(app: Any, sid: str | None, cwd: Path | str, *, providers: tuple[str,
 
     # OS sandbox (off by default)
     scfg = _section(app, "sandbox")
+    if scfg.get("enabled", False) and claude_login:
+        _claude_token_env(app, lc, proxy, sid)
     if scfg.get("enabled", False):
         from . import sandbox
 
@@ -150,7 +156,7 @@ def prepare(app: Any, sid: str | None, cwd: Path | str, *, providers: tuple[str,
         if not ok:
             raise LaunchRefused(f"The agent sandbox is switched on but can't start here ({why}). "
                                 "Turn [sandbox] enabled off in Settings to run without it.")
-        writable = [*roots[1:], str(data_dir() / "claude_code" / (sid or "_")), str(data_dir() / "trash"),
+        writable = [*([] if read_only else roots[1:]), str(data_dir() / "claude_code" / (sid or "_")), str(data_dir() / "trash"),
                     str(data_dir() / "shims"), *[str(x) for x in scfg.get("extra_writable") or []]]
         here = {os.path.realpath(r) for r in roots}
         deny = [p for p in _known_projects(app) if os.path.realpath(p) not in here
@@ -186,11 +192,47 @@ def prepare(app: Any, sid: str | None, cwd: Path | str, *, providers: tuple[str,
                 Path(roots[1]).mkdir(parents=True, exist_ok=True)
                 hide.append((Path(roots[1]).parent, [roots[1]]))
             text = sandbox.build_profile(cwd, writable=writable, deny_read=[*deny, *deny_data], proxy_port=port,
-                                         deny_read_except=hide)
+                                         deny_read_except=hide, project_writable=not read_only)
             lc.profile = sandbox.write_profile(data_dir() / "sandbox", text)
         except Exception as e:  # noqa: BLE001
             raise LaunchRefused(f"Couldn't build the agent sandbox: {e}") from e
     return lc
+
+
+CLAUDE_TOKEN_KEY = "claude_oauth"  # Keychain account claude_oauth:default
+NO_CLAUDE_TOKEN = ("Claude Code can't use its Keychain login inside the agent sandbox. Run `claude setup-token` in a "
+                   "terminal and paste the token in Settings → Claude Code → Sandbox login, or turn the sandbox off.")
+
+
+def _claude_token_env(app: Any, lc: Launch, proxy: Any, sid: str | None) -> None:
+    from ..config import get_key
+
+    if not get_key(CLAUDE_TOKEN_KEY):
+        raise LaunchRefused(NO_CLAUDE_TOKEN)
+    if proxy is not None and sid and _section(app, "egress_proxy").get("broker", True):
+        try:
+            lc.env_add.update(proxy.broker.env_for(sid, CLAUDE_TOKEN_KEY))
+        except Exception as e:  # noqa: BLE001 — never fall back to handing out the real token
+            raise LaunchRefused(f"key broker failed for the Claude login: {e}") from e
+        lc.replaced_keys[CLAUDE_TOKEN_KEY] = CLAUDE_TOKEN_KEY
+    else:  # no broker: the agent holds the token itself (like an API key without the proxy)
+        lc.env_add["CLAUDE_CODE_OAUTH_TOKEN"] = get_key(CLAUDE_TOKEN_KEY) or ""
+
+
+def codex_args(launch: Launch, args: list[str]) -> list[str]:
+    """macOS can't start a sandbox inside another one, so under GDW's sandbox Codex's own (`--sandbox
+    workspace-write` / `read-only`, also Seatbelt) fails every command and file write. GDW's profile already
+    confines it (read-only too: prepare(read_only=True)), so Codex runs with its own sandbox off."""
+    if launch.profile is None or "--sandbox" not in args:
+        return list(args)
+    out = list(args)
+    i = out.index("--sandbox")
+    out[i + 1] = "danger-full-access"
+    return out
+
+
+def codex_read_only(args: list[str]) -> bool:
+    return "--sandbox" in args and args[args.index("--sandbox") + 1] == "read-only"
 
 
 def end_session(app: Any, sid: str) -> None:
@@ -242,5 +284,5 @@ async def stop(app: Any) -> None:
         app.egress_proxy = None
 
 
-__all__ = ["Launch", "LaunchRefused", "prepare", "start", "stop", "end_session"]
+__all__ = ["Launch", "LaunchRefused", "prepare", "codex_args", "codex_read_only", "start", "stop", "end_session"]
 _ = sys  # keep import for platform checks by callers

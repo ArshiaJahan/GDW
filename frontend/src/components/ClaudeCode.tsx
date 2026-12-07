@@ -5,7 +5,7 @@
 // GameDevWorkstation never sees their tokens.
 import { Check, Copy, KeyRound, RefreshCw, TerminalSquare } from "lucide-react";
 import { useEffect, useState } from "react";
-import { get, post } from "../lib/api";
+import { api, get, post } from "../lib/api";
 import { actions, useStore, type Msg, type Session } from "../lib/store";
 
 export const HARNESSES: [string, string][] = [
@@ -121,6 +121,46 @@ export function ClaudeLoginNotice({ m, sessionId }: { m: Msg; sessionId?: string
   );
 }
 
+type SandboxLogin = { saved: boolean; hint: string | null; sandbox: boolean };
+
+/** Settings → Claude Code → Sandbox login: the `claude setup-token` token Claude Code uses inside the agent
+ *  sandbox (its Keychain login can't be read there). Kept in the Keychain; with the egress proxy on, the agent
+ *  only gets a placeholder. */
+export function SandboxLoginSetting() {
+  const [st, setSt] = useState<SandboxLogin | null>(null);
+  const [tok, setTok] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => { get<SandboxLogin>("/claude-code/sandbox-login").then((x) => setSt(x ?? null)).catch(() => setSt(null)); }, []);
+  const save = async () => {
+    setErr(null);
+    try { setSt(await post<SandboxLogin>("/claude-code/sandbox-login", { token: tok.trim() })); setTok(""); }
+    catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+  };
+  const remove = async () => { setSt(await api<SandboxLogin>("/claude-code/sandbox-login", { method: "DELETE" })); };
+  if (st?.saved) return (
+    <div className="flex items-center gap-2 text-[13px] min-w-0" data-testid="sandbox-login">
+      <KeyRound size={13} className="text-ok shrink-0" /><span>Token saved</span>
+      {st.hint && <code className="font-mono text-muted">{st.hint}</code>}
+      <button className="btn btn-ghost px-2 py-0.5" onClick={remove}>Remove</button>
+    </div>
+  );
+  return (
+    <div className="min-w-0 flex-1" data-testid="sandbox-login">
+      <div className="flex items-center gap-2">
+        <input className="input flex-1 font-mono text-[12.5px]" type="password" value={tok} aria-label="Claude setup-token"
+          placeholder="sk-ant-oat01-…" spellCheck={false} autoComplete="off"
+          onChange={(e) => setTok(e.target.value)} onKeyDown={(e) => e.key === "Enter" && tok.trim() && save()} />
+        <button className="btn px-2 py-0.5" disabled={!tok.trim()} onClick={save}>Save</button>
+      </div>
+      <div className="text-[12px] text-muted mt-1 flex items-center gap-1">
+        Run <code className="font-mono">claude setup-token</code> in a terminal and paste the token here.
+        <CopyButton text="claude setup-token" label="Copy command" />
+      </div>
+      {err && <div className="text-[12px] text-warn mt-1">{err}</div>}
+    </div>
+  );
+}
+
 /** Settings → Claude Code. */
 export function ClaudeCodeSettings({ st, save, Row, TextSetting }: {
   st: any; save: (body: any, field?: string) => unknown;
@@ -151,6 +191,9 @@ export function ClaudeCodeSettings({ st, save, Row, TextSetting }: {
           {cli && cli.installed && !cli.logged_in && <span className="text-muted">Run <code className="font-mono">claude auth login</code> in a terminal.</span>}
           <button className="btn btn-ghost px-1 py-0.5" aria-label="Check again" title="Check again" onClick={refresh}><RefreshCw size={13} /></button>
         </div>
+      </Row>
+      <Row label="Sandbox login" hint="Needed only with the agent sandbox on: Claude Code can't read its Keychain login inside it. Kept in the Keychain; with the egress proxy on, Claude Code gets a placeholder and the proxy adds the token" noMark>
+        <SandboxLoginSetting />
       </Row>
       <Row label="CLI path" hint="Empty: look it up (PATH, ~/.local/bin, ~/.claude/local, /opt/homebrew/bin)">
         <TextSetting value={c.cli_path ?? ""} label="claude CLI path" placeholder="/opt/homebrew/bin/claude"

@@ -504,3 +504,121 @@ def test_sandbox_cannot_read_other_sessions_tokens_or_trash(tmp_path, proj):
               if body in subprocess.run(lc.wrap(["/bin/cat", str(data_dir() / rel)]),
                                         capture_output=True, text=True).stdout]
     assert leaked == []
+
+
+async def test_proxy_starts_without_a_comfyui_address(tmp_path, monkeypatch):
+    """A config with no [comfyui] url used to crash the proxy at startup (urlparse("").hostname is None)."""
+    from types import SimpleNamespace
+
+    from gamedevworkstation.features import agent_launch
+
+    monkeypatch.setenv("GDW_HOME", str(tmp_path))
+    app = SimpleNamespace(config=SimpleNamespace(egress_proxy={"enabled": True}, comfyui={}, trash={}), approvals=None)
+    await agent_launch.start(app)
+    try:
+        assert app.egress_proxy is not None and app.egress_proxy.port
+    finally:
+        await agent_launch.stop(app)
+
+
+def test_codex_runs_without_its_own_sandbox_inside_gdws():
+    """macOS refuses a sandbox inside a sandbox (sandbox_apply: Operation not permitted), so Codex's own
+    Seatbelt is switched off when GDW's profile already wraps it, and only then."""
+    from pathlib import Path
+
+    from gamedevworkstation.features import agent_launch as al
+
+    args = ["codex", "exec", "--json", "--sandbox", "workspace-write", "-C", "/p", "-"]
+    plain = al.Launch(app=None, sid="s", cwd=Path("/p"), roots=["/p"])
+    assert al.codex_args(plain, args) == args
+    boxed = al.Launch(app=None, sid="s", cwd=Path("/p"), roots=["/p"], profile=Path("/x.sb"))
+    assert al.codex_args(boxed, args)[4] == "danger-full-access"
+    assert al.codex_read_only(["codex", "--sandbox", "read-only"]) and not al.codex_read_only(args)
+
+
+def test_read_only_profile_keeps_the_project_unwritable(tmp_path):
+    from gamedevworkstation.features import sandbox
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    rw = sandbox.build_profile(proj, home=tmp_path / "h", tmpdir=None, abs_write_dirs=[])
+    ro = sandbox.build_profile(proj, home=tmp_path / "h", tmpdir=None, abs_write_dirs=[], project_writable=False)
+    real = sandbox._canon(proj)
+    assert f'(subpath "{real}")' in rw and f'(subpath "{real}")' not in ro
+
+
+# ---------------------------------------------------------------- Claude Code login inside the sandbox
+
+
+def _sandbox_app(tmp_path, monkeypatch, *, proxy=None):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("GDW_HOME", str(tmp_path / "gdw"))
+    monkeypatch.setenv("GDW_NO_KEYCHAIN", "1")
+    cfg = SimpleNamespace(sandbox={"enabled": True}, egress_proxy={"broker": True}, trash={"enabled": False})
+    return SimpleNamespace(config=cfg, egress_proxy=proxy, db=SimpleNamespace(all=lambda *a: []),
+                           worktrees_root=lambda sid: tmp_path / "wt" / sid)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS sandbox")
+def test_sandboxed_claude_without_a_token_is_refused_with_how_to_fix(tmp_path, monkeypatch):
+    from gamedevworkstation.features import agent_launch as al
+
+    app = _sandbox_app(tmp_path, monkeypatch)
+    (tmp_path / "p").mkdir()
+    with pytest.raises(al.LaunchRefused, match="claude setup-token"):
+        al.prepare(app, "s1", tmp_path / "p", claude_login=True)
+    al.prepare(app, "s1", tmp_path / "p")  # other agents don't need it
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS sandbox")
+def test_sandboxed_claude_gets_a_placeholder_not_the_token(tmp_path, monkeypatch):
+    from gamedevworkstation.config import set_key
+    from gamedevworkstation.features import agent_launch as al
+    from gamedevworkstation.features.egress_proxy import EgressProxy
+
+    proxy = EgressProxy()
+    proxy.port = proxy.broker.port = 1234
+    app = _sandbox_app(tmp_path, monkeypatch, proxy=proxy)
+    (tmp_path / "p").mkdir()
+    real = "sk-ant-oat01-" + "x" * 40
+    set_key("claude_oauth", "default", real)
+    env = al.prepare(app, "s1", tmp_path / "p", claude_login=True).apply_env({"PATH": "/bin"})
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"].startswith("gdw-ph-") and real not in env.values()
+    assert env["ANTHROPIC_BASE_URL"].endswith("/broker/claude_oauth/s1")
+    app.egress_proxy = None  # no proxy: the token itself, as with an API key
+    assert al.prepare(app, "s1", tmp_path / "p", claude_login=True).apply_env({})["CLAUDE_CODE_OAUTH_TOKEN"] == real
+
+
+def test_broker_sends_the_claude_token_as_bearer_and_slides_expiry():
+    from gamedevworkstation.features.cred_broker import CredBroker
+
+    now = [0.0]
+    b = CredBroker(key_lookup=lambda p, prof: "real", clock=lambda: now[0])
+    tok = b.mint("s1", "claude_oauth", ttl=100)
+    now[0] = 90
+    b._check(tok, "s1", "claude_oauth")  # used: good for another 100 s
+    now[0] = 180
+    assert b._check(tok, "s1", "claude_oauth") == "default"
+    now[0] = 400
+    with pytest.raises(Exception, match="expired"):
+        b._check(tok, "s1", "claude_oauth")
+
+
+def test_sandbox_login_accepts_a_wrapped_token(tmp_path, monkeypatch):
+    """`claude setup-token` prints the token across two lines; a copy keeps the break and an indent."""
+    from fastapi.testclient import TestClient
+
+    from gamedevworkstation.app import AppState
+    from gamedevworkstation.config import get_key
+    from gamedevworkstation.server import create_app
+
+    monkeypatch.setenv("GDW_HOME", str(tmp_path))
+    monkeypatch.setenv("GDW_NO_KEYCHAIN", "1")
+    c = TestClient(create_app("t", AppState(db_path=tmp_path / "a.db")), headers={"Authorization": "Bearer t"})
+    tok = "sk-ant-oat01-" + "a" * 60 + "_-" + "b" * 30
+    r = c.post("/api/claude-code/sandbox-login", json={"token": tok[:70] + "\n " + tok[70:] + "\n"})
+    assert r.status_code == 200 and r.json()["saved"] and tok not in r.text
+    assert get_key("claude_oauth") == tok
+    assert c.post("/api/claude-code/sandbox-login", json={"token": "sk-ant-api03-nope"}).status_code == 400
+    assert not c.delete("/api/claude-code/sandbox-login").json()["saved"]

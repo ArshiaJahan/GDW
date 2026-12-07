@@ -1,5 +1,6 @@
 """Quarantine, rm shims, bypass refusals and the outside-write journal. Everything runs in tmp dirs."""
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -288,3 +289,17 @@ def test_undo_allowed_roots_and_symlinks(env):
     blob.unlink()
     blob.write_bytes(b"v1")
     assert trash.undo(eid, allowed_roots=[tmp])["ok"] and f.read_text() == "v1"
+
+
+@pytest.mark.skipif(sys.platform == "win32" or not shutil.which("zsh"), reason="zsh only")
+def test_login_shell_keeps_the_shims_first(tmp_path, monkeypatch):
+    """Codex runs `zsh -lc`: path_helper and the user's .zprofile rebuild PATH. The ZDOTDIR wrappers read the
+    user's files, then put the shims first again, so `rm` still goes to the trash."""
+    monkeypatch.setenv("GDW_HOME", str(tmp_path / "gdw"))
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".zprofile").write_text('export PATH="/usr/bin:/bin"\nexport FROM_USER_PROFILE=1\n')
+    env = trash.shim_env({"PATH": "/usr/bin:/bin", "HOME": str(home)}, "s1", [tmp_path])
+    out = subprocess.run(["zsh", "-lc", 'command -v rm; echo "$FROM_USER_PROFILE"'], env=env, capture_output=True,
+                         text=True).stdout.split()
+    assert out[0] == str(trash.ensure_shim_dir() / "rm") and out[1] == "1"
