@@ -28,7 +28,7 @@ FAKE_KEY = "sk-ant-api03-" + "Ab1" * 14
     ("rm Assets", "protected path"),
     ("rm ./Assets/", "protected path"),
     ("rm /x/proj/Assets/Foo.cs", "protected path"),
-    ("rm Assets/*", "protected path"),
+    ("rm Assets/*", "bulk delete"),  # a glob delete is a bulk delete first (still a card)
     ("rmdir ProjectSettings", "protected path"),
     ("unlink Packages/manifest.json", "protected path"),
     ("mv Assets /tmp/Assets.bak", "protected path"),

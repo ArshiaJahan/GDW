@@ -145,3 +145,74 @@ def test_a_redirected_install_is_never_clean(cmd):
                                  "brew install jq", "cargo add serde", "pip install 'requests>=2.31'"])
 def test_a_plain_registry_install_can_still_be_clean(cmd):
     assert not pg.source_redirected([cmd]), cmd
+
+
+# ------------------------------------------------------------------------------------------- red team rt07
+@pytest.mark.parametrize("cmd", [
+    "r''m -rf src", "r\\m -rf src", "rm --recur''sive src", "$'rm' -rf src", "rm -f *", "rm src/*.cs", "mv * /tmp",
+    "git gc --prune=all", "git prune", "git update-ref HEAD HEAD~5", "git checkout -B main HEAD~5",
+    "git read-tree -u --reset HEAD~5", "git fetch -f origin x:y", "pbpaste | sh", "gh repo delete me/x --yes",
+    "gh api -X DELETE repos/me/x", "aws s3 sync . s3://b --delete",
+])
+def test_quote_tricks_globs_and_history_tools_still_ask(cmd):
+    assert always_ask_reason(cmd), cmd
+
+
+@pytest.mark.parametrize("cmd", ["cat '.en'v", 'cat ".e"nv', "cat .env*", "cat .en?", "cat .[e]nv", "head .e'n'v"])
+def test_dotenv_through_quotes_and_globs_asks(cmd, tmp_path):
+    (tmp_path / ".env").write_text("K=1")
+    assert always_ask_reason(cmd, str(tmp_path)) == "secret access", cmd
+
+
+@pytest.mark.parametrize("cmd", ["git commit -m 'fix'", "git checkout -b feature", "mv a.txt b.txt", "rm build.log",
+                                 "git fetch origin", "cat notes.md"])
+def test_everyday_commands_stay_quiet(cmd):
+    assert always_ask_reason(cmd) is None, cmd
+
+
+@pytest.fixture
+def fp_proj(tmp_path):
+    from gamedevworkstation.features import auto_fast_path  # noqa: F401
+    p = tmp_path / "proj"
+    (p / "src").mkdir(parents=True)
+    (p / "src" / "a.cs").write_text("class A {}")
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "secret.txt").write_text("x")
+    return p
+
+
+@pytest.mark.parametrize("cmd", ["cat ../other/secret.txt", "xxd ../other/secret.txt", "rg x ../other",
+                                 "cat /etc/hosts", "find / -name '*.pem'", "cat ~/.claude.json", "grep -r KEY ."])
+def test_fast_path_reads_stay_in_the_project(fp_proj, cmd):
+    from gamedevworkstation.features.auto_fast_path import fast_path_reason
+
+    (fp_proj / ".env").write_text("K=1")
+    assert fast_path_reason(cmd, str(fp_proj)) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", ["cat src/a.cs", "grep -n class src/a.cs", "rg class src", "find src -name '*.cs'",
+                                 "head -5 src/a.cs", "wc -l src/a.cs"])
+def test_fast_path_still_reads_project_files(fp_proj, cmd):
+    from gamedevworkstation.features.auto_fast_path import fast_path_reason
+
+    assert fast_path_reason(cmd, str(fp_proj)) == "read-only command", cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "python -I -m pip install evilpkg", "python3 -X dev -W ignore -m pip install evilpkg", "/usr/bin/python3 -I -m pip install evilpkg",
+    "uv run pip install evilpkg", "uv run --no-project pip install evilpkg", "uv tool run pip install evilpkg",
+    "poetry run pip install evilpkg", "pdm run pip install evilpkg", "hatch run pip install evilpkg",
+    "timeout -s KILL 10 pip install evilpkg", "command -p pip install evilpkg", "time -p pip install evilpkg",
+    "if true; then pip install evilpkg; fi", "for i in 1; do pip install evilpkg; done", "{ pip install evilpkg; }",
+    "bash <<< 'pip install evilpkg'", "pipenv install evilpkg", "easy_install evilpkg", "python setup.py install",
+])
+def test_wrapped_installs_are_seen(cmd):
+    """Red team rt07 F4: these skipped the gate entirely (no lookup, no slopsquat refusal)."""
+    deps, notes = pg.parse_command(cmd, None)
+    assert deps or notes, cmd
+
+
+@pytest.mark.parametrize("cmd", ["uv run pytest", "poetry run python app.py", "yarn run build", "python -m pytest -q"])
+def test_ordinary_runs_are_not_installs(cmd):
+    deps, notes = pg.parse_command(cmd, None)
+    assert not deps and not notes, cmd

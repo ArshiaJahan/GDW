@@ -203,6 +203,8 @@ def _preset_row(p: dict) -> dict:
     name, transport = str(p.get("name") or ""), str(p.get("transport") or "stdio")
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", name):
         raise ValueError("name: letters, digits, - and _ (max 40)")
+    if "__" in name or name.lower() == "gdw":
+        raise ValueError("name: no double underscore and not gdw")
     if transport not in ("stdio", "http") or (transport == "stdio" and not p.get("command")) \
             or (transport == "http" and not str(p.get("url") or "").startswith(("http://", "https://"))):
         raise ValueError("a stdio preset needs a command, an http one an http(s) url")
@@ -463,6 +465,8 @@ class MCPManager:
         name = (body.get("name") or "").strip()
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", name):
             raise ValueError("Name: letters, digits, - and _ (max 40)")
+        if "__" in name or name.lower() == "gdw":
+            raise ValueError("Name: no double underscore (tool names use it as a separator) and not gdw")
         transport = body.get("transport", "stdio")
         if transport not in ("stdio", "http"):
             raise ValueError("transport is stdio or http")

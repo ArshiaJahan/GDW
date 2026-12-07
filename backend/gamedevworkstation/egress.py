@@ -11,7 +11,13 @@ from typing import Iterable
 from urllib.parse import unquote, urlsplit
 
 SECRET_FILE_GLOBS = (".env", ".env.*", ".envrc", "*.pem", "*_rsa", "*_ed25519", "id_rsa*", "id_ed25519*", "credentials", "credentials.*",
-                     "*.p12", "*.pfx", "*.keystore", "*.key", ".netrc", ".npmrc", ".git-credentials", ".pgpass", "secrets.*")
+                     "*.p12", "*.pfx", "*.keystore", "*.key", ".netrc", ".npmrc", ".git-credentials", ".pgpass", "secrets.*",
+                     # red team rt07 F8: cloud, CI and app secrets that ordinary names gave away
+                     "secret", "secret.*", ".secret*", "*.secret", "*_secret.*", "*-secret.*", "client_secret*.json",
+                     "*.tfstate", "*.tfstate.*", "*.tfvars", "service-account*.json", "*service_account*.json",
+                     "google-services.json", "googleservice-info.plist", "appsettings.production.json", ".pypirc",
+                     "kubeconfig", "*.kubeconfig", "wp-config.php", ".vault-token", "rclone.conf", ".secrets",
+                     "*.jks", "*.p8", "*.mobileprovision", "keystore.properties", "local.properties")
 # Templates carry no secrets by convention (the Auto rules use the same list).
 SECRET_FILE_TEMPLATES = (".env.example", ".env.sample", ".env.template", ".env.dist")
 MAX_TAINT_PER_SESSION = 200

@@ -323,3 +323,17 @@ def test_restore_refuses_a_forged_item_that_links_out(env):
     res = trash.restore(man["id"], allowed_roots=[proj])
     assert not res["ok"] and "link" in res["reason"]
     assert (victim / "important.txt").read_text() == "keep me" and not (proj / "stolen.txt").exists()
+
+
+@pytest.mark.parametrize("cmd", ["/bin/r[m] x.txt", "/bin/r? -f x.txt", 'echo "/bin/rm x.txt" | sh',
+                                 "printf 'rm x.txt' | bash", "ln -s /bin/rm del && ./del x.txt", "cp /bin/rm ./d"])
+def test_more_raw_delete_spellings_are_refused(env, cmd):
+    """Red team rt06: these deleted project files for good, past the shim."""
+    proj, _e, _ = env
+    assert trash.pre_tool_reason("Bash", {"command": cmd}, proj, [proj]), cmd
+
+
+@pytest.mark.parametrize("cmd", ["ls *.txt", "cat src/[ab].cs", "echo hi | sh -c 'cat'", "rm x.txt", "ln -s a b"])
+def test_ordinary_commands_are_not_refused(env, cmd):
+    proj, _e, _ = env
+    assert trash.pre_tool_reason("Bash", {"command": cmd}, proj, [proj]) is None, cmd

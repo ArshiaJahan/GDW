@@ -760,6 +760,20 @@ def _git_reason(args: list[str], here: str | None, roots: list[str]) -> str | No
     return None
 
 
+# red team rt06: `/bin/r[m] x`, `echo "/bin/rm x" | sh`, `ln -s /bin/rm del; ./del x`
+_GLOB_PROG = re.compile(r"(?:^|[;&|(`]|\$\()\s*(?:\w+=\S*\s+)*(?:sudo\s+|env\s+|command\s+|exec\s+)*"
+                        r"(?=[^\s]*[A-Za-z])[\w./~-]*[*?\[][\w./*?\[\]-]*(?=\s|$)")
+
+
+def _code_only(cmd: str) -> str:
+    """The command without heredoc bodies and quoted strings (text there is data, not a command name)."""
+    cmd = re.sub(r"(?s)<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?(?:\n[ \t]*\2[ \t]*(?:\n|$)|\Z)", " ", cmd)
+    return re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", "''", cmd)
+_PIPE_TO_SHELL = re.compile(r"\|\s*(?:sudo\s+)?(?:/bin/|/usr/bin/|/usr/local/bin/|/opt/homebrew/bin/)?"
+                            r"(?:ba|z|da|k|fi)?sh\b(?!\S)")
+_COPY_RM = re.compile(r"\b(?:ln|cp|install|ditto|rsync)\b[^;&|\n]*\s(?:/usr)?/bin/(?:rm|unlink|rmdir|srm)\b")
+
+
 def _check(cmd: str, cwd: str | None, roots: list[str], depth: int) -> str | None:
     from . import taint, tool_hints
 
@@ -777,6 +791,12 @@ def _check(cmd: str, cwd: str | None, roots: list[str], depth: int) -> str | Non
         return "inline interpreter code that deletes files"
     if _BACKSLASH_RM.search(cmd) and _cwd_in(cwd, roots):
         return "a backslash-escaped rm"
+    if ctx and _GLOB_PROG.search(_code_only(cmd)):
+        return "a command name written as a pattern (/bin/r[m])"
+    if ctx and _PIPE_TO_SHELL.search(cmd) and re.search(r"\b(?:rm|unlink|rmdir|shred|srm)\b", cmd):
+        return "a delete piped into a shell"
+    if ctx and _COPY_RM.search(cmd):
+        return "a copy or link of a delete program"
     for _sep, seg in taint._shell_segments(cmd):
         toks = taint._tokens(seg)
         j = 0

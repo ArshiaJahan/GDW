@@ -680,9 +680,21 @@ def _parse_args(prog: str, args: list[str], cwd: str | None) -> list[Dep]:
     if prog in ("pip", "pip3"):
         return _pip(args, cwd)
     if prog in ("python", "py", "pypy"):
-        if len(args) >= 2 and args[0] == "-m" and args[1] in ("pip", "uv", "pipx", "poetry"):
-            return _parse_args(args[1], args[2:], cwd)
+        i = 0
+        while i < len(args) and args[i].startswith("-") and args[i] != "-m" and not args[i].startswith("-m"):
+            i += 2 if args[i] in ("-X", "-W", "--check-hash-based-pycs") else 1  # -I -E -s -S -u -B -O -X dev -W x
+        rest = args[i:]
+        if rest[:1] and rest[0].startswith("-m") and len(rest[0]) > 2:
+            rest = ["-m", rest[0][2:], *rest[1:]]
+        if len(rest) >= 2 and rest[0] == "-m" and rest[1] in ("pip", "uv", "pipx", "poetry", "pdm", "easy_install"):
+            return _parse_args(rest[1], rest[2:], cwd)
+        if rest[:2] == ["setup.py", "install"] or rest[:2] == ["setup.py", "develop"]:
+            return [Dep("pypi", "setup.py", source="local-archive", origin="setup.py")]
         return []
+    if prog in ("easy_install", "pipenv") and args[:1] in (["install"], [] if prog == "easy_install" else ["install"]):
+        return _pip(["install", *args[1:]], cwd) if prog == "pipenv" else _pip(["install", *args], cwd)
+    if prog == "easy_install":
+        return _pip(["install", *args], cwd)
     if prog in ("uv", "uvx"):
         return _uv(args, cwd, prog)
     if prog in ("poetry", "pdm"):
@@ -831,6 +843,40 @@ def parse_command(command: str, cwd: str | None = None, _depth: int = 0) -> tupl
         _WRITTEN.reset(tok)
 
 
+# `<tool> run|exec <command>`: the command after the verb runs as given (red team rt07 F4)
+_TOOL_RUNNERS = {"uv", "poetry", "pdm", "hatch", "pipx", "bundle", "pnpm", "yarn", "xcrun", "rye", "pipenv"}
+_RUNNER_VERBS = {"run", "exec"}
+_RUN_VALUE_OPTS = {"--with", "--python", "-p", "--from", "--project", "--directory", "--env-file", "--group",
+                   "--extra", "-e", "--package", "--spec"}
+
+
+def _runner_cmd(prog: str, args: list[str]) -> int | None:
+    """Index where the wrapped command starts in `uv run [opts] CMD ...` (also `uv tool run`), or None."""
+    i = 0
+    if prog == "uv" and args[:2] == ["tool", "run"]:
+        i = 2
+    elif prog == "xcrun":
+        i = 0
+    elif args[:1] and args[0] in _RUNNER_VERBS:
+        i = 1
+    else:
+        return None
+    while i < len(args) and args[i].startswith("-"):
+        if args[i] == "--":
+            i += 1
+            break
+        i += 2 if args[i] in _RUN_VALUE_OPTS else 1
+    if i >= len(args):
+        return None
+    if prog in ("pnpm", "yarn") and args[0] == "run" and not _prog(args[i]) in _MANAGERS:
+        return None  # `yarn run build`: a package.json script (handled by _script_deps)
+    return i if _prog(args[i]) in _MANAGERS | {"python", "py", "pypy", "pip", "easy_install", "pipenv"} else None
+
+
+_SHELL_KEYWORDS = re.compile(r"(^|[;&|\n(]\s*)(?:(?:if|then|else|elif|do|while|until|!|\{|time\s+-p|command\s+-p|"
+                             r"timeout\s+(?:-[sk]\s+\S+\s+)*\S+|for\s+\w+\s+in\s+[^;]*;\s*do)\s+)+")
+
+
 def _parse(command: str, cwd: str | None, _depth: int) -> tuple[list[Dep], list[str]]:
     from .tool_hints import _segments
 
@@ -847,6 +893,11 @@ def _parse(command: str, cwd: str | None, _depth: int) -> tuple[list[Dep], list[
         notes += n
     for sub in re.findall(r"`([^`]+)`|\$\(([^()]+)\)", re.sub(r"'[^']*'", "''", command)) if _depth < 3 else []:
         d, n = _parse(sub[0] or sub[1], cwd, _depth + 1)
+        deps += d
+        notes += n
+    command = _SHELL_KEYWORDS.sub(lambda m: m.group(1), command)  # `if x; then pip install y; fi`, `{ ...; }`
+    for body in re.findall(r"""\b(?:ba|z|da|k)?sh\s+<<<\s*(?:'([^']*)'|"([^"]*)")""", command) if _depth < 3 else []:
+        d, n = _parse(body[0] or body[1], cwd, _depth + 1)  # bash <<< 'pip install x'
         deps += d
         notes += n
     segs = _segments(command)
@@ -883,6 +934,10 @@ def _parse(command: str, cwd: str | None, _depth: int) -> tuple[list[Dep], list[
             deps += d
             notes += n
             continue
+        if prog in _TOOL_RUNNERS and _depth < 3 and (k := _runner_cmd(prog, args)) is not None:
+            d, n = _parse(shlex.join(args[k:]), cwd, _depth + 1)  # `uv run pip install x`, `poetry run pip ...`
+            deps += d
+            notes += n  # and the runner's own options below (uv run --with x)
         if prog in _RUNNERS and _depth < 3 and any(a in ("exec", "run", "x", "shell") for a in args[:2]):
             rest = args[next(k for k, a in enumerate(args) if a in ("exec", "run", "x", "shell")) + 1:]
             rest = rest[rest.index("--") + 1:] if "--" in rest else rest

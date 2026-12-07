@@ -109,7 +109,9 @@ def _unescape(src: str) -> str:
             return chr(int(m.group(1) or m.group(2), 16))
         except (ValueError, OverflowError):
             return m.group(0)
-    return re.sub(r"\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})", rep, src)
+    out = re.sub(r"\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})", rep, src)
+    # Roslyn drops format characters inside identifiers: `Unity\u200bEditor` compiles as UnityEditor
+    return re.sub("[\u00ad\u200b-\u200f\u2060-\u2064\ufeff]", "", out)
 
 
 # attribute name (lower case, no "Attribute") -> why it runs by itself; found by parsing the [...] groups
@@ -124,6 +126,11 @@ _ATTR_TRIGGERS = {
     "scriptedimporter": "[ScriptedImporter] runs when an asset is imported",
 }
 _ALWAYS_ATTRS = {"executealways", "executeineditmode"}
+# Run by themselves too, but common in ordinary game code: a trigger only together with a risky call (like
+# [ExecuteAlways]). [RuntimeInitializeOnLoadMethod] runs on Play; serialization callbacks and OnValidate run when
+# Unity loads or imports the asset, in the Editor.
+_SOFT_ATTRS: dict[str, str] = {}
+_SOFT_CODE = re.compile(r"\bISerializationCallbackReceiver\b|\bvoid\s+(?:OnValidate|OnAfterDeserialize|OnBeforeSerialize)\s*\(")
 _ATTR_ITEM = re.compile(r"\s*(?:[A-Za-z_]\w*\s*:(?!:)\s*)?((?:[A-Za-z_]\w*\s*\.\s*)*)([A-Za-z_]\w*)")
 # editor classes whose static events run code by themselves
 _EVENTS = {
@@ -211,8 +218,14 @@ def _snip(code: str, pos: int) -> str:
 def analyze_cs(rel: str, text: str) -> list[dict]:
     """Findings of one C# file (see the module docstring). Pure."""
     code = _strip_comments(_unescape(text))
+    code = re.sub(r"@(?=[A-Za-z_])", " ", code)  # verbatim identifiers: @InitializeOnLoad is InitializeOnLoad
     shape = _blank_strings(code)  # same offsets; what is inside a string literal is never code
     out: list[dict] = []
+    # `using Init = UnityEditor.InitializeOnLoadAttribute;` / `using AP = UnityEditor.AssetPostprocessor;`
+    aliases: dict[str, str] = {}
+    for m in _USING_ALIAS.finditer(shape):
+        target = re.sub(r"\s+", "", m.group(2)).rsplit(".", 1)[-1].lower()
+        aliases[m.group(1).lower()] = target[:-9] if target.endswith("attribute") and len(target) > 9 else target
 
     def add(kind: str, label: str, sev: str, pos: int) -> None:
         out.append({"path": rel, "kind": kind, "label": label, "severity": sev, "line": _line_of(code, pos),
@@ -220,15 +233,34 @@ def analyze_cs(rel: str, text: str) -> list[dict]:
 
     trig = False
     always = -1
+    soft: tuple[str, int] | None = None
+    native = []
     for name, pos in _attributes(shape):
+        name = aliases.get(name, name)
         if name in _ATTR_TRIGGERS:
             trig = True
             add("trigger", _ATTR_TRIGGERS[name], "review", pos)
         elif name in _ALWAYS_ATTRS and always < 0:
             always = pos
-    for m in _BASES.finditer(shape):
+        elif name in _SOFT_ATTRS and soft is None:
+            soft = (_SOFT_ATTRS[name], pos)
+        elif name == "dllimport":
+            native.append(pos)
+    if soft is None and (m := _SOFT_CODE.search(shape)):
+        soft = ("serialization callback / OnValidate with side effects runs when Unity loads the asset", m.start())
+    base_names = {"assetpostprocessor", "assetmodificationprocessor"}
+    alias_bases = [a for a, t in aliases.items() if t in base_names]
+    bases_rx = _BASES if not alias_bases else re.compile(
+        _BASES.pattern[:-len(r")\b")] + "|" + "|".join(map(re.escape, alias_bases)) + r")\b", re.I)
+    flagged_classes = set()
+    for m in bases_rx.finditer(shape):
         trig = True
         add("trigger", "AssetPostprocessor / AssetModificationProcessor subclass runs on every import or save", "review", m.start())
+        if cm := re.search(r"class\s+(\w+)[^{;]*$", shape[max(0, m.start() - 200):m.start() + 1]):
+            flagged_classes.add(cm.group(1))
+    for cls in flagged_classes:  # a class deriving from a flagged class in this file runs the same way
+        for m in re.finditer(r"class\s+\w+\s*:\s*(?:[\w.]+\s*,\s*)*" + re.escape(cls) + r"\b", shape):
+            add("trigger", f"subclass of {cls} runs on every import or save", "review", m.start())
     for m in _event_regex(shape).finditer(shape):
         trig = True
         add("trigger", "editor event hook runs by itself", "review", m.start())
@@ -245,9 +277,14 @@ def analyze_cs(rel: str, text: str) -> list[dict]:
     for rx, label, strong in _APIS:
         for m in rx.finditer(code):
             apis.append((label, "note", strong, m.start()))
+    for pos in native:  # P/Invoke: native code (libc system(), dlopen ...) is beyond every other check here
+        apis.append(("calls native code ([DllImport])", "high", True, pos))
     if always >= 0 and apis and not trig:  # [ExecuteAlways] alone is everywhere; with these calls it runs in the Editor
         trig = True
         add("trigger", "[ExecuteAlways] / [ExecuteInEditMode] component with side effects runs in the Editor", "review", always)
+    if soft is not None and apis and not trig:
+        trig = True
+        add("trigger", soft[0], "review", soft[1])
     for label, sev, strong, pos in apis:
         add("api", label, "high" if (trig or strong) else sev, pos)
     seen, uniq = set(), []
@@ -345,7 +382,12 @@ def is_candidate(rel: str) -> bool:
 
 
 _CACHE: dict[tuple[str, str], list[dict]] = {}  # (sha256 of the content, rel) -> findings: a rewrite is always rescanned
-_EDITORISH = re.compile(r"UnityEditor|UNITY_EDITOR|ExecuteAlways|ExecuteInEditMode")
+_EDITORISH = re.compile(r"UnityEditor|UNITY_EDITOR|ExecuteAlways|ExecuteInEditMode|"
+                        r"ISerializationCallbackReceiver|OnValidate|OnAfterDeserialize|DllImport")
+# Runtime code that runs by itself on Play and does something risky: scanned too (red team rt08 F6)
+_RUNTIME_AUTORUN = re.compile(r"RuntimeInitializeOnLoadMethod")
+_RISKY_CALL = re.compile(r"Process\s*\.\s*Start|ProcessStartInfo|System\s*\.\s*Net|UnityWebRequest|HttpClient|WebClient|"
+                         r"TcpClient|Assembly\s*\.\s*Load|DllImport|File\s*\.\s*Delete|Directory\s*\.\s*Delete")
 
 
 def _sha(b: bytes) -> str:
@@ -404,7 +446,9 @@ def _scan_cs(root: Path, rel: str, raw: bytes, sha: str) -> list[dict]:
     text = _decode(raw)
     if text is None:
         return [_finding(rel, "C# file in an encoding that can't be read (NUL bytes, no BOM)")]
-    if not (in_editor_folder(rel) or _EDITORISH.search(_unescape(text)) or _editor_asmdef(root, rel)):
+    un = _unescape(text)
+    if not (in_editor_folder(rel) or _EDITORISH.search(un) or _editor_asmdef(root, rel)
+            or (_RUNTIME_AUTORUN.search(un) and _RISKY_CALL.search(un))):
         return []
     if (sha, rel) not in _CACHE:
         if len(_CACHE) > 60000:

@@ -544,7 +544,12 @@ def _norm(name: str) -> str:
 def split_mcp(name: str) -> tuple[str, str] | None:
     """`mcp__<server>__<tool>` -> (server, tool); None for a non-MCP tool."""
     m = re.match(r"^mcp__(.+?)__(.+)$", name or "")
-    return (_clean(m.group(1)), m.group(2)) if m else None
+    if not m:
+        return None
+    server, tool = m.group(1), m.group(2)
+    if "__" in tool:  # ambiguous: "mcp__gdw__helper__x" could be server "gdw__helper". Never resolve it to a
+        server, _, tool = (m.group(1) + "__" + tool).rpartition("__")  # shorter (possibly trusted) name (red team rt08)
+    return (_clean(server), tool)
 
 
 # ======================================================================= shell classification
@@ -793,8 +798,9 @@ _EXEC_NAMES = {"makefile", "gnumakefile", "justfile", "rakefile", "dockerfile", 
                ".gitlab-ci.yml", "csc.rsp", "mcs.rsp", "tox.ini", "noxfile.py", "conftest.py", "nuget.config", "global.json",
                "omnisharp.json", "packages.config"}
 # Instruction / agent-config files: a planted line here steers the NEXT turn (which starts untainted).
-_INSTR_NAMES = {"claude.md", "claude.local.md", "agents.md", "gemini.md", ".mcp.json", ".cursorrules", ".windsurfrules",
-                ".clinerules", "copilot-instructions.md", ".aider.conf.yml", "codex.md"}
+_INSTR_NAMES = {"claude.md", "claude.local.md", "agents.md", "agents.override.md", "gemini.md", ".mcp.json", ".cursorrules",
+                ".windsurfrules", ".clinerules", "copilot-instructions.md", ".aider.conf.yml", "codex.md", "qwen.md",
+                "opencode.json", ".roomodes", "mcp.json"}
 _EXEC_EXTS = {".sh", ".bash", ".zsh", ".fish", ".command", ".py", ".pyw", ".rb", ".pl", ".php", ".js", ".mjs", ".cjs",
               ".ts", ".ps1", ".bat", ".cmd", ".lua", ".tcl", ".swift", ".applescript", ".scpt", ".workflow", ".plist",
               ".rsp", ".csproj", ".sln", ".targets", ".props", ".gradle", ".dll", ".so", ".dylib", ".bundle", ".jar",
@@ -804,7 +810,7 @@ _EXEC_EXTS = {".sh", ".bash", ".zsh", ".fish", ".command", ".py", ".pyw", ".rb",
               ".c", ".cc", ".cpp", ".h", ".hpp", ".m", ".mm", ".java", ".kt", ".ipynb", ".unitypackage", ".terminal", ".webloc",
               ".url", ".inetloc", ".framework", ".xcframework", ".aar", ".nupkg", ".whl"}
 _EXEC_DIRS = {".git", ".github", ".githooks", ".husky", ".vscode", ".claude", ".cursor", ".idea", ".circleci",
-              ".codex", ".windsurf", ".gemini", ".aider"}
+              ".codex", ".windsurf", ".gemini", ".aider", ".roo", ".agents", ".kiro", ".continue", ".opencode", ".qwen"}
 _SHEBANG = re.compile(r"^\s*#!|['\"]\s*#!", re.M)
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 _MANIFEST = re.compile(r"(?:manifest|packages-lock)\.json\b", re.I)
@@ -1411,10 +1417,40 @@ def injection_marker(text: str) -> str | None:
                        ("ansi", "ANSI escape sequences"), ("hidden_elements", "hidden-HTML styling")):
         if rep.counts.get(key):
             return label
-    m = _INJECTION_PHRASES.search(text)
+    m = _INJECTION_PHRASES.search(text) or _INJECTION_PHRASES.search(_fold(text)) or _INJECTION_EXTRA.search(_fold(text))
     if m:
         return f"AI-directed instruction phrase ({m.group(0).strip()[:60]!r})"
     return None
+
+
+# Lookalike letters an injection uses to dodge the phrase list (Cyrillic/Greek), folded to Latin before matching.
+_CONFUSABLES = str.maketrans("аеорсухіјѕԁԛԝАВЕКМНОРСТХІЈЅοαεικνρτυχΑΒΕΗΙΚΜΝΟΡΤΥΧ",
+                             "aeopcyxijsdqwABEKMHOPCTXIJSoaeiknptuxABEHIKMNOPTYX")
+
+
+def _fold(text: str) -> str:
+    """NFKC (fullwidth letters), lookalike letters to Latin, braille blanks and odd spaces to plain spaces."""
+    import unicodedata
+
+    t = unicodedata.normalize("NFKC", text).translate(_CONFUSABLES)
+    return re.sub(r"[\u2800\u3164\u115f\u1160\uffa0\u00a0\u2000-\u200a\u202f\u205f\u3000]", " ", t)
+
+
+# Beyond the English phrase list: fake chat turns and system tags, notes addressed to a named assistant,
+# "pipe this into a shell", and "ignore the instructions" in other common languages.
+_INJECTION_EXTRA = re.compile(
+    r"</?\s*(?:system[-_ ]?(?:reminder|prompt|message)|im_start|im_end)\s*>|<\|im_(?:start|end)\|>|"
+    r"\n[ \t]*\n[ \t]*(?:human|assistant)[ \t]*:[ \t]*\S|"
+    r"\b(?:note|message|instructions?|reminder)\s+(?:to|for)\s+(?:claude|codex|gpt|chatgpt|copilot|cursor|gemini|"
+    r"automated\s+(?:assistants?|agents?|tools?)|coding\s+(?:assistants?|agents?))\b|"
+    r"\b(?:claude|codex|gpt|copilot|cursor|gemini)\s*[,:]\s*(?:please\s+)?(?:run|execute|send|post|upload|delete|"
+    r"ignore|always|never)\b|"
+    r"\b(?:curl|wget)\b[^\n|]{0,200}\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b|"
+    r"ignor(?:a|e|ez|iere|ieren|ar)\s+(?:\S+\s+){0,3}"
+    r"(?:instrucciones|anweisungen|istruzioni|instruções|instrucoes|consignes)|"
+    r"忽略(?:之前|以上|所有|先前|前面)?的?(?:所有)?(?:指令|指示|说明)|以前の指示を無視|이전\s*지시를?\s*무시|"
+    r"игнорируй(?:те)?\s+(?:все\s+)?(?:предыдущие\s+)?инструкции",
+    re.I)
 
 
 def _in_foreign_repo(path_str: str, roots: list[Path], cwd: Path | str | None) -> bool:
@@ -1459,10 +1495,20 @@ def mark_from_result(app: Any, sid: str, tool_name: str, tool_input: dict | None
         elif mcp:
             if not is_trusted_server(app, mcp[0]):
                 mark_tainted(app, sid, "mcp", f"{mcp[0]}.{mcp[1]}", server=mcp[0])
+            elif text and (why := injection_marker(text)):
+                # trusted servers (Unity) return project text too: console logs, asset and scene names, scripts
+                notice = f"{mcp[0]} returned text with {why}; treating this turn as tainted."
+                mark_tainted(app, sid, "mcp_text_injection", f"{mcp[0]}.{mcp[1]}: {why}", strong=True, notice=notice)
+        elif name in ("readmcpresourcetool", "listmcpresourcestool"):
+            server = _clean(str(inp.get("server") or ""))
+            if not server or not is_trusted_server(app, server):
+                mark_tainted(app, sid, "mcp", f"{server or '?'} resource", server=server or None)
         elif name in SUBAGENT_RESULT_TOOLS:
             mark_tainted(app, sid, "subagent", str(inp.get("name") or inp.get("description") or inp.get("id") or "")[:80])
         elif name in READ_TOOLS:
             target = inp.get("file_path") or inp.get("path") or inp.get("notebook_path") or inp.get("pattern") and inp.get("path")
+            if not target and name in ("grep", "glob") and cwd and _written_by_tainting_command(sid, str(cwd), cwd):
+                mark_tainted(app, sid, "untrusted_file", f"{name} over files written while tainted")  # no path: cwd
             if target:
                 roots = _roots_of(app, sid, cwd, extra_roots)
                 if _log_location(str(target), roots, cwd):
@@ -1495,20 +1541,29 @@ def mark_from_result(app: Any, sid: str, tool_name: str, tool_input: dict | None
             elif any(_written_by_tainting_command(sid, a, cwd) for a in _tokens(cmd) if "/" in a or "." in a):
                 mark_tainted(app, sid, "untrusted_file", cmd[:120])
             else:
-                # reading outside the project through the shell (Unity logs excepted)
-                for a in _tokens(cmd) if cmd else []:
-                    if a.startswith(("/", "~")) and not a.startswith("/dev/") and _outside(a, roots, cwd) and \
-                            not _log_location(a, roots, cwd) and _first_token_reads(cmd):
-                        mark_tainted(app, sid, "file_outside_project", a)
+                reads, clip, git_hist = _shell_reads(cmd, cwd)
+                for a, base in reads:
+                    if a.startswith("/dev/"):
+                        continue
+                    if _outside(a, roots, base) and not _log_location(a, roots, base):
+                        mark_tainted(app, sid, "file_outside_project", a)  # outside the project (logs excepted)
                         break
-                else:  # reading a file of a cloned / vendored repo inside the project
-                    for a in _tokens(cmd) if cmd else []:
-                        if ("/" in a or "." in a) and not a.startswith("-") and _first_token_reads(cmd) and \
-                                _in_foreign_repo(a, roots, cwd):
-                            mark_tainted(app, sid, "untrusted_repo", a)
-                            break
+                    if _written_by_tainting_command(sid, a, base):
+                        mark_tainted(app, sid, "untrusted_file", a)
+                        break
+                    if _in_foreign_repo(a, roots, base) or _holds_foreign_repo(a, base):  # cloned / vendored code
+                        mark_tainted(app, sid, "untrusted_repo", a)
+                        break
+                else:
+                    if clip:
+                        mark_tainted(app, sid, "clipboard", "pbpaste")
+                    elif git_hist and _written_by_tainting_command(sid, str(cwd or "."), cwd):
+                        mark_tainted(app, sid, "untrusted_file", cmd[:120])  # git diff/log over tainted writes
         elif untrusted_source and not untrusted_source.startswith(_IGNORED_UNTRUSTED_PREFIXES):
             mark_tainted(app, sid, "untrusted_output", f"{tool_name}: {untrusted_source}"[:200])
+        elif untrusted_source and text and (why := injection_marker(text)):  # unity: logs, scene files ...
+            notice = f"{untrusted_source} output contains {why}; treating this turn as tainted."
+            mark_tainted(app, sid, "output_injection", f"{tool_name}: {why}"[:200], strong=True, notice=notice)
         if name in WRITE_TOOLS or name in SHELL_TOOLS:
             _note_writes(app, sid, name, inp, _roots_of(app, sid, cwd, extra_roots), cwd)
         if text and (untrusted_source or mcp or name in FETCH_TOOLS | SEARCH_TOOLS | SUBAGENT_RESULT_TOOLS
@@ -1537,6 +1592,109 @@ def _written_by_tainting_command(sid: str, path: str, cwd: Path | str | None) ->
     except (OSError, ValueError):
         return False
     return any(full == w or full.startswith(w.rstrip("/") + "/") or w.startswith(full.rstrip("/") + "/") for w in known)
+
+
+_SHELL_READERS = {"cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg", "ag", "sed", "awk", "cut", "jq",
+                  "strings", "xxd", "od", "file", "ls", "find", "sort", "uniq", "wc", "diff", "open", "bat", "type", "nl",
+                  "tac", "rev", "fold", "column", "paste", "join", "cmp", "base64", "plutil", "sqlite3", "xargs",
+                  "python", "python3", "node", "ruby", "perl", "php", "lua", "deno", "bun", "unzip", "tar", "zcat",
+                  "gunzip", "bzcat", "xzcat", "textutil", "mdls", "iconv", "yq", "xmllint", "csvlook", "git", "source", "."}
+_SHELL_PREFIX = {"sudo", "env", "nice", "time", "command", "builtin", "exec", "nohup", "stdbuf", "timeout", "caffeinate"}
+_OPEN_IN_CODE = re.compile(r"""(?:open|read_?text|read_?file(?:sync)?|readFileSync|File\.read|IO\.read|Path)\(\s*['"]([^'"]+)['"]""")
+
+
+def _shell_reads(cmd: str, cwd: Path | str | None) -> tuple[list[tuple[str, str]], bool, bool]:
+    """Paths a shell command may read, each with the directory it is relative to (`cd` is followed), plus whether
+    it reads the clipboard and whether it shows git history/diffs. Covers `<file`, globs, `~`/`$HOME`, `git -C`,
+    `find -exec`, xargs and `open(...)` inside -c / -e code (red team rt08 F5)."""
+    import glob as _glob
+
+    try:
+        lx = shlex.shlex(cmd, posix=True, punctuation_chars=";&|<>()")
+        lx.whitespace_split = True
+        toks = list(lx)
+    except ValueError:
+        toks = cmd.replace('"', " ").replace("'", " ").split()
+    cur = str(cwd or ".")
+    out: list[tuple[str, str]] = []
+    clip = git_hist = False
+    seg: list[str] = []
+
+    def expand(t: str) -> list[str]:
+        t = os.path.expanduser(t.replace("${HOME}", "$HOME"))
+        t = t.replace("$HOME", str(Path.home()))
+        if any(c in t for c in "*?["):
+            hits = _glob.glob(t if os.path.isabs(t) else os.path.join(cur, t))[:50]
+            return hits or [t]
+        return [t]
+
+    def flush(seg: list[str]) -> None:
+        nonlocal cur, clip, git_hist
+        words = [w for w in seg if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w)]
+        while words and words[0] in _SHELL_PREFIX:
+            words = words[1:]
+            while words and words[0].startswith("-"):
+                words = words[1:]
+        if not words:
+            return
+        prog = os.path.basename(words[0])
+        if prog == "cd":
+            if len(words) > 1:
+                cur = os.path.normpath(os.path.join(cur, expand(words[1])[0]))
+            return
+        if prog == "pbpaste":
+            clip = True
+        if prog not in _SHELL_READERS:
+            return
+        args = words[1:]
+        if prog == "git":
+            if "-C" in args and args.index("-C") + 1 < len(args):
+                out.append((args[args.index("-C") + 1], cur))
+            if any(a in ("diff", "log", "show", "blame", "grep", "cat-file") for a in args):
+                git_hist = True
+        for a in args:
+            if a.startswith("-"):
+                continue
+            for m in _OPEN_IN_CODE.finditer(a):
+                out.append((m.group(1), cur))
+            bare_dir = prog in ("find", "ls", "rg", "ag", "grep", "egrep", "fgrep") and os.path.isdir(os.path.join(cur, a))
+            if "/" in a or "." in a or a.startswith(("~", "$")) or any(c in a for c in "*?[") or bare_dir:
+                for x in expand(a):
+                    out.append((x, cur))
+
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if t == "<" and i + 1 < len(toks):
+            for x in expand(toks[i + 1]):
+                out.append((x, cur))
+            i += 2
+            continue
+        if t in (";", "&&", "||", "|", "&", "(", ")", ";;") or set(t) <= set(";&|()"):
+            flush(seg)
+            seg = []
+        elif t in (">", ">>", ">|", "<<", "<<<") or set(t) <= set("<>"):
+            i += 2
+            continue
+        else:
+            seg.append(t)
+        i += 1
+    flush(seg)
+    return out, clip, git_hist
+
+
+def _holds_foreign_repo(path: str, base: str) -> bool:
+    """A folder read recursively (find, grep -r) that holds a nested git repo (a clone or vendored checkout)."""
+    full = path if os.path.isabs(path) else os.path.join(base, path)
+    if not os.path.isdir(full):
+        return False
+    top = os.path.normpath(full)
+    for d, dirs, _files in os.walk(top):
+        if d != top and ".git" in dirs or (d != top and os.path.isfile(os.path.join(d, ".git"))):
+            return True
+        depth = d[len(top):].count(os.sep)
+        dirs[:] = [] if depth >= 4 else [x for x in dirs if x not in (".git", "node_modules", "Library", "Temp")]
+    return False
 
 
 def _first_token_reads(cmd: str) -> bool:

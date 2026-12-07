@@ -12,6 +12,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -86,6 +87,13 @@ def _segment_is_bulk(tokens: list[str]) -> bool:
         low = [t.lower() for t in rest]
         if name == "rm" and (_short_has(rest, "rR") or "--recursive" in rest):
             return True
+        if name in ("rm", "unlink", "srm", "truncate") and any(any(c in t for c in "*?[") for t in rest):
+            return True  # rm *, rm -f src/*, truncate -s 0 src/*
+        if name == "srm":
+            return True
+        if name == "mv" and len(rest) >= 2 and any(any(c in t for c in "*?[") for t in rest[:-1]) and \
+                (rest[-1].startswith(("/", "~", "..")) or "/tmp" in rest[-1]):
+            return True  # mv * /tmp: a bulk delete in effect
         if name == "rmdir" and (_short_has(rest, "p") or "--parents" in rest or "/s" in low):
             return True
         if name == "shred":
@@ -151,11 +159,17 @@ def _git_rewrites(sub: str | None, after: list[str]) -> bool:
     if sub == "reflog":
         return bool(pos and pos[0] in ("expire", "delete"))
     if sub == "gc":
-        return any(t.startswith("--prune=now") for t in after)
-    if sub == "update-ref":
-        return "d" in shorts
+        return any(t.startswith(("--prune=now", "--prune=all")) for t in after)
+    if sub == "prune":
+        return True
+    if sub == "update-ref":  # deleting a ref, or moving HEAD / a branch: commits can drop out of reach
+        return bool("d" in shorts or (pos and (pos[0] == "HEAD" or pos[0].startswith("refs/heads/"))))
+    if sub == "read-tree":
+        return bool(longs & {"--reset"} or "u" in shorts)
+    if sub == "fetch":
+        return bool("f" in shorts or "--force" in longs or any(t[:1] == "+" for t in pos))
     if sub in ("checkout", "switch"):
-        return bool("f" in shorts or longs & {"--force", "--discard-changes"}
+        return bool("f" in shorts or "B" in shorts or "C" in shorts or longs & {"--force", "--discard-changes", "--force-create"}
                     or (sub == "checkout" and pos[-1:] == ["."]))
     if sub == "restore":
         return "." in pos
@@ -171,11 +185,23 @@ def _segment_rewrites_history(tokens: list[str]) -> bool:
     return False
 
 
+def _shell_words(seg: str) -> list[str]:
+    """Words the way a shell joins them: `r''m` and `r\\m` are rm, `'.en'v` is .env, `$'rm'` is rm (red team rt07)."""
+    seg = re.sub(r"\$'((?:[^'\\]|\\.)*)'", lambda m: "'" + m.group(1).replace("'", "") + "'", seg)
+    try:
+        return [t for t in shlex.split(seg, posix=True) if t]
+    except ValueError:
+        return [t for t in seg.replace('"', " ").replace("'", " ").split() if t]
+
+
 def _segments(command: str):
     for seg in _SEGMENT_SPLIT.split(command):
-        tokens = [t for t in seg.replace('"', " ").replace("'", " ").split() if t]
-        if tokens:
-            yield tokens
+        raw = [t for t in seg.replace('"', " ").replace("'", " ").split() if t]
+        joined = _shell_words(seg)
+        if joined and joined != raw:
+            yield joined
+        if raw:
+            yield raw
 
 
 def is_bulk_delete(command: str) -> bool:
@@ -326,7 +352,36 @@ _REDIRECT_PREFIX = re.compile(r"^(?:\d*[<>]+|[-\w]+=@|@)+")  # `<.env`, `2>x`, `
 _MORE_SECRET_NAMES = (".envrc", ".npmrc", ".git-credentials", ".pgpass", "*.pfx", "secrets.*")
 
 
-def _segment_is_secret(tokens: list[str]) -> bool:
+_SECRET_NAMES_FOR_GLOBS = (".env", ".env.local", ".env.production", ".envrc", ".npmrc", ".netrc", ".git-credentials",
+                           ".pgpass", "credentials", "id_rsa", "id_ed25519", ".pypirc", "config.toml",
+                           "gamedevworkstation.db", "secrets.json", "secrets.yml")
+
+
+def _glob_hits_secret(token: str, cwd: str | None) -> bool:
+    """A glob word (`.en?`, `.[e]nv`, `.e*`, `.aw[s]/credentials`) that names, or expands to, a secret file."""
+    from ..egress import is_secret_file
+
+    t = _REDIRECT_PREFIX.sub("", token)
+    if not any(c in t for c in "*?["):
+        return False
+    last = t.rstrip("/").rsplit("/", 1)[-1].lower()
+    if any(fnmatch.fnmatchcase(n, last) for n in _SECRET_NAMES_FOR_GLOBS):
+        return True
+    import glob as _glob
+
+    pat = os.path.expanduser(t)
+    if not os.path.isabs(pat):
+        pat = os.path.join(cwd or os.getcwd(), pat)
+    for hit in _glob.glob(pat)[:200]:
+        low = hit.lower()
+        if is_secret_file(hit) or any(m in low for m in _SECRET_MARKERS):
+            return True
+    return False
+
+
+def _segment_is_secret(tokens: list[str], cwd: str | None = None) -> bool:
+    if any(_glob_hits_secret(t, cwd) for t in tokens):
+        return True
     cands = [x for raw in tokens for x in (raw, _REDIRECT_PREFIX.sub("", raw), *re.split(r"[<>@=]", raw)) if x]
     for t in cands:
         for form in {t.lower(), posixpath.normpath(t).lower() if t.strip() else ""}:
@@ -353,7 +408,16 @@ def always_ask_reason(command: str, cwd: str | None = None) -> str | None:
         return "protected path"
 
 
+_REMOTE_DESTRUCTIVE = re.compile(
+    r"\bgh\s+(?:repo\s+(?:delete|archive|rename|edit\s+--visibility)|secret\s+(?:set|delete|remove)|"
+    r"release\s+delete|variable\s+(?:set|delete)|api\b[^|;&\n]*(?:-X|--method)\s*['\"]?(?:DELETE|PUT|PATCH))|"
+    r"\baws\s+s3\s+(?:rm\b|rb\b|sync\b[^|;&\n]*--delete)|\bgsutil\s+(?:-m\s+)?(?:rm|rb)\b|"
+    r"\b(?:pbpaste|xclip|xsel|wl-paste)\b[^;&\n]*\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b", re.I)
+
+
 def _always_ask_reason(command: str, cwd: str | None) -> str | None:
+    if _REMOTE_DESTRUCTIVE.search(command):
+        return "remote change or clipboard run"
     segs = list(_segments(command))
     if any(_segment_is_bulk(t) for t in segs):
         return "bulk delete"
@@ -363,7 +427,7 @@ def _always_ask_reason(command: str, cwd: str | None) -> str | None:
         return "scripted delete"
     if any(_segment_touches_protected(t, cwd) for t in segs):
         return "protected path"
-    if any(_segment_is_secret(t) for t in segs) or _security_keychain_access(command):
+    if any(_segment_is_secret(t, cwd) for t in segs) or _security_keychain_access(command):
         return "secret access"
     return None
 

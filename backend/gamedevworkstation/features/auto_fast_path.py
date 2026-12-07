@@ -9,7 +9,9 @@ ALLOWED (each as the WHOLE command: at most one leading `cd <literal in-project 
 newline chains of allowed segments; `|` only between read-only segments; rule 4 must stand alone):
   1. Read-only inspection with strict flag allowlists: ls cat head tail wc grep stat du df diff file find (no
      -exec/-delete/-fprint*/-ok) rg sort uniq date xxd sed (no -i), plus inert output-only tools (echo, cut, tr,
-     jq, ...). An unknown flag means None; long options only count with their exact spelling.
+     jq, ...). An unknown flag means None; long options only count with their exact spelling. Every path they
+     name stays inside the project (no `..`, no absolute paths elsewhere, no symlinks out) and isn't a secret
+     file; recursive reads (grep -r, rg, find) skip the fast path when the tree holds one.
   2. Read-only git: status, diff, log, show, branch (list only), rev-parse, ls-files, with exact flag allowlists
      (no unique-prefix abbreviations; no -c/-C/--git-dir/--work-tree/--exec-path; no pager, external-diff or
      textconv flags; only `--no-pager` / `--no-optional-locks` before the subcommand). NOT allowed: add, commit,
@@ -956,6 +958,54 @@ _CAT = dict(short="AbeEnstTuv", long=("--number", "--number-nonblank", "--show-a
                                       "--show-tabs", "--show-nonprinting"))
 
 
+_READERS = {"cat", "grep", "egrep", "fgrep", "xxd", "rg", "sort", "uniq", "file", "find"}
+_RECURSIVE = {"rg", "find"}
+
+
+def _tree_has_secret(p: str) -> bool:
+    from ..egress import is_secret_file
+
+    if not os.path.isdir(p):
+        return is_secret_file(p)
+    n = 0
+    for dp, dns, fns in os.walk(p, followlinks=False):
+        dns[:] = [d for d in dns if d not in (".git", "node_modules", "Library", "Temp")]
+        for f in fns:
+            n += 1
+            if n > _MAX_TREE or is_secret_file(f):
+                return True
+    return False
+
+
+def _check_read_operands(base: str, args: list, ctx: _Ctx) -> None:
+    """Every path a read-only command names stays in the project and isn't a secret (red team rt07 F1/F2):
+    `cat ../other/x`, `cat .en?`, `rg AKIA ~`, `grep -r KEY .` over a .env, `find / -name '*.pem'`."""
+    from ..egress import is_secret_file
+
+    recursive = base in _RECURSIVE or any(str(a).startswith("-") and not str(a).startswith("--") and
+                                          ("r" in str(a)[1:] or "R" in str(a)[1:]) or str(a) in ("--recursive",
+                                          "--dereference-recursive") for a in args) and base in ("grep", "egrep", "fgrep")
+    stop = False
+    for a in args:
+        t = str(a)
+        if base == "find" and (stop or t.startswith(("-", "(", "!"))):
+            stop = True  # find: only the leading start paths are paths
+            continue
+        if t.startswith("-") or not t:
+            continue
+        globby = not a.quoted and any(c in t for c in _GLOB_CH)
+        if not ("/" in t or t.startswith((".", "~")) or globby or os.path.lexists(os.path.join(ctx.cur, t))):
+            continue  # a grep / rg pattern word
+        for full in ctx.safe_paths(a, glob=globby):
+            if is_secret_file(full):
+                raise _Reject("secret file")
+            if recursive and os.path.isdir(full) and _tree_has_secret(full):
+                raise _Reject("recursive read over a secret file")
+    if recursive and not any(not str(a).startswith("-") and (os.path.lexists(os.path.join(ctx.cur, str(a)))) for a in args):
+        if _tree_has_secret(ctx.cur):  # rg PATTERN / grep -r PATTERN with no path: the current folder
+            raise _Reject("recursive read over a secret file")
+
+
 def _check_segment(seg: _Seg, ctx: _Ctx, sole: bool) -> None:
     toks, hds, out_files = _strip_redirects(seg.toks, ctx)
     if not toks:
@@ -1000,6 +1050,8 @@ def _check_segment(seg: _Seg, ctx: _Ctx, sole: bool) -> None:
         raise _Reject("heredoc")
     if out_files and base not in ("cat", "echo", "printf"):
         raise _Reject("redirect target on this command")
+    if base in _READERS or base in _STRICT:
+        _check_read_operands(base, args, ctx)
     if base in ("cp", "mv"):
         if not sole or hds:
             raise _Reject("cp/mv must be the only command")

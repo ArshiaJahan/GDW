@@ -904,7 +904,7 @@ GameDevWorkstation's plan card with the plan text; approving it switches the ses
 **Keep planning** sends your feedback back. Unrecognized non-GDW tools still get an approval card in Plan mode; the harness cannot classify
 their effects. Auto runs Claude Code in its own `auto` mode. Before Claude Code decides, GameDevWorkstation
 checks folder scope, sensitive files, git metadata and Plan restrictions, and takes before-write snapshots.
-It shows a permission card only when Claude Code asks, and deletes of folders or many files, and git commands that rewrite or discard history (force push, reset --hard, rebase, branch -D …), always ask, even in Auto. So does a script that deletes or moves files (`os.remove`, `shutil.rmtree`, `Path.unlink`, `fs.rmSync`, `File.Delete`, or `rm` run from inside it). A script or heredoc that only edits or writes files doesn't. GameDevWorkstation never uses `bypassPermissions` or `dontAsk`.
+It shows a permission card only when Claude Code asks, and deletes of folders or many files, and git commands that rewrite or discard history (force push, reset --hard, rebase, branch -D …), always ask, even in Auto. So does a script that deletes or moves files (`os.remove`, `shutil.rmtree`, `Path.unlink`, `fs.rmSync`, `File.Delete`, or `rm` run from inside it). A script or heredoc that only edits or writes files doesn't. Quote and glob tricks count as what the shell makes of them (`r''m -rf`, `cat '.en'v`, `cat .en?`), and a delete with a glob (`rm *.cs`, `mv * /tmp`) is a bulk delete. History tools that drop commits (`git gc --prune=now`, `git prune`, `git update-ref`, `git checkout -B` …), remote deletes (`gh repo delete`, `gh api -X DELETE`, `aws s3 sync --delete`) and clipboard text piped into a shell ask too. The fast path that skips the classifier only takes reads inside the project, never of secret files (cloud credentials, Terraform state, service-account keys and the like count as secrets too). GameDevWorkstation never uses `bypassPermissions` or `dontAsk`.
 Hook registration failure, timeout or cancellation ends the process with an error; there is no silent
 fallback. Auto always requires the hook. In other modes, `pre_tool_hook=false` disables it.
 
@@ -1152,7 +1152,7 @@ When a turn reads untrusted content (a web page, search results, an MCP server's
 outside the project), GameDevWorkstation asks before anything it cannot prove safe for the rest of that turn. Only reads, simple
 in-project edits of non-executable files, Unity compile/tests and read-only git run without a card; scripts and
 Editor code, network commands, installs, `git push`, writes outside the project, subagents, unknown tools and
-untrusted MCP servers ask. Trusted MCP servers are matched by exact name: `gdw`, the built-in `unity` server, the `[unity] mcp_server` name and `[security] taint_trusted_servers`; a name that merely contains "unity" is not trusted. While the turn is tainted, a trusted Unity server may only run read-only actions (reading the console, finding objects, getting or listing); execute, menu, build and package tools ask. Writing code or instruction files (`.cs`, `.asmdef`, scripts, shaders, native libraries, `package.json`, `CLAUDE.md`, `AGENTS.md`, `.mcp.json`, `.env`, `.claude/`, `.github/` ...) asks, and so does running code (Unity, tests, interpreters, `./script`) after source files were written in the same turn. Files written during a tainted turn are remembered for the session: until you press **Mark reviewed** in the side panel (it lists them with **Open diff**), reading them counts as untrusted content and running code asks, in later turns too. This applies in every
+untrusted MCP servers ask. Trusted MCP servers are matched by exact name: `gdw`, the built-in `unity` server, the `[unity] mcp_server` name and `[security] taint_trusted_servers`; a name that merely contains "unity" is not trusted, and a server can't be named `gdw` or contain `__` (so `gdw__helper` can't pass for `gdw`). Text a trusted server returns (Unity console logs, asset and scene names, scripts) is still scanned: an instruction aimed at an AI taints the turn. The scan also folds lookalike and fullwidth letters, catches fake `<system-reminder>` tags and chat turns, notes addressed to Claude or Codex, `curl ... | sh`, and "ignore the instructions" in several languages. Shell reads count like the Read tool: `cd x && cat`, `<file`, globs, `find -exec`, `git -C x show`, `open()` inside `python -c`, `../` and `$HOME` paths, and `pbpaste`. While the turn is tainted, a trusted Unity server may only run read-only actions (reading the console, finding objects, getting or listing); execute, menu, build and package tools ask. Writing code or instruction files (`.cs`, `.asmdef`, scripts, shaders, native libraries, `package.json`, `CLAUDE.md`, `AGENTS.md`, `.mcp.json`, `.env`, `.claude/`, `.github/` ...) asks, and so does running code (Unity, tests, interpreters, `./script`) after source files were written in the same turn. Files written during a tainted turn are remembered for the session: until you press **Mark reviewed** in the side panel (it lists them with **Open diff**), reading them counts as untrusted content and running code asks, in later turns too. This applies in every
 mode, including Auto, the fast path and allowlists, and it resets at your next message. Hidden text (HTML comments,
 invisible Unicode, hidden elements, terminal escapes) is removed from outside content and you see a notice.
 
@@ -1214,11 +1214,15 @@ pins. Claude Code is refused an unapproved tool by name.
 ### Project agent files need approval
 
 A project's `.claude/` folder, `.mcp.json`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.codex/`, `.gemini/`,
-`.cursorrules` and `.gamedevworkstation/hooks.toml` are ignored until you approve their exact content: one card
+`.cursorrules` and `.gamedevworkstation/hooks.toml` are ignored until you approve their exact content. Other agent
+CLIs' files are listed too: `AGENTS.override.md` (Codex reads it before `AGENTS.md`), `QWEN.md`, `opencode.json`,
+`.windsurfrules`, `.clinerules`, and the `.cursor/`, `.roo/`, `.agents/`, `.kiro/`, `.continue/` folders. One card
 lists them with what each does (hook commands, MCP server commands, allowed tools). Any change asks again. Until
 then GameDevWorkstation doesn't put them in the prompt and starts Claude Code without project settings or the
 project's MCP list. An agent that writes one of these files (in any harness, by any tool or shell command) gets a
-card first.
+card first. That includes names a shell builds from a variable (`echo x > $f`), output options (`sort -o`,
+`wget -P`), the project's `.git/hooks` and `.git/config`, and `git config` settings that make your own git run
+something later (`core.hooksPath`, `core.fsmonitor`, aliases, filters, credential helpers).
 
 - **Turn off:** `[security] repo_trust = false`.
 - **Limits:** only top-level files are checked, not nested `CLAUDE.md` files. Codex reads its own files, so it is

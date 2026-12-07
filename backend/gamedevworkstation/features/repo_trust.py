@@ -43,10 +43,16 @@ KIND_NO = "repo_declined"
 APPROVAL_KIND = "repo_trust"
 HOOKS_FILE = ".gamedevworkstation/hooks.toml"
 
-TOP_FILES = frozenset({"claude.md", "claude.local.md", "agents.md", "gemini.md", ".mcp.json", ".cursorrules"})
-TOP_DIRS = frozenset({".claude", ".codex", ".gemini"})
+# Files and folders other agent CLIs load too (Codex's AGENTS.override.md wins over AGENTS.md; Cursor, Copilot,
+# Windsurf, Cline, Roo, OpenCode, Qwen, Kiro, Continue): a cloned repo's copy is shown on the review card.
+TOP_FILES = frozenset({"claude.md", "claude.local.md", "agents.md", "agents.override.md", "gemini.md", "qwen.md",
+                       "codex.md", ".mcp.json", ".cursorrules", ".windsurfrules", ".clinerules", "opencode.json",
+                       ".roomodes", ".aider.conf.yml"})
+TOP_DIRS = frozenset({".claude", ".codex", ".gemini", ".cursor", ".windsurf", ".roo", ".agents", ".kiro",
+                      ".continue", ".opencode", ".qwen", ".clinerules"})
 # Instruction files the CLIs also load from sub folders (Claude Code reads a nested CLAUDE.md when it touches that folder).
-NESTED_FILES = frozenset({"claude.md", "claude.local.md", "agents.md", "gemini.md"})
+NESTED_FILES = frozenset({"claude.md", "claude.local.md", "agents.md", "agents.override.md", "gemini.md", "qwen.md",
+                          ".mcp.json"})
 # State the CLI writes into .claude: skipped only as DIRECT children of .claude, never under skills/commands/agents/hooks.
 SKIP_PARTS = frozenset({"worktrees", "todos", "shell-snapshots", "statsig"})
 WALK_SKIP = frozenset({"library", "temp", "node_modules", ".git", "obj"})  # not walked for nested instruction files

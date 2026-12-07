@@ -493,13 +493,17 @@ async def _change_hook(ev: Any) -> Any:
     return HookResult("block", reason=why, gate="guardrails") if why else None
 
 
-_CFG_NAME = re.compile(r"(?<![\w-])(\.claude(?:/|\b)|\.mcp\.json|claude(?:\.local)?\.md|agents\.md|gemini\.md|\.codex/|\.gemini/|"
+_CFG_NAME = re.compile(r"(?<![\w-])(\.claude(?:/|\b)|\.mcp\.json|claude(?:\.local)?\.md|agents(?:\.override)?\.md|gemini\.md|"
+                       r"qwen\.md|opencode\.json|\.windsurfrules|\.clinerules|\.roomodes|copilot-instructions\.md|"
+                       r"\.(?:cursor|windsurf|roo|agents|kiro|continue|opencode)/|\.vscode/mcp\.json|\.codex/|\.gemini/|"
+
                        r"\.cursorrules|\.claude\.json|\.gamedevworkstation/(?:hooks|held_out)\.toml)", re.IGNORECASE)
 _PLAN_FILE = re.compile(r"/\.claude/plans/[^/]+\.md$")
 _READ_TOOLS = {"read", "glob", "grep", "ls", "read_file", "list_dir", "search", "search_files", "notebookread", "view"}
 # names a shell glob could be spelling (matched with fnmatch; a leading dot must be written, as in a shell)
 _CFG_NAMES = (".claude", ".codex", ".gemini", ".mcp.json", ".cursorrules", ".claude.json", "claude.md", "claude.local.md",
-              "agents.md", "gemini.md")
+              "agents.md", "agents.override.md", "gemini.md", "qwen.md", "opencode.json", ".windsurfrules", ".clinerules",
+              ".roomodes", ".cursor", ".windsurf", ".roo", ".agents", ".kiro", ".continue", ".opencode")
 _CFG_DIRS = {".claude", ".codex", ".gemini"}
 _SHELL_READ_CMDS = {"cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg", "ls", "wc", "file", "stat", "diff",
                     "bat", "nl", "echo", "printf", "pwd", "test", "[", "tree", "du", "realpath", "readlink", "cmp", "od",
@@ -595,6 +599,12 @@ def _patch_names(path: str, cwd: Path | str | None) -> str | None:
     return None
 
 
+# git settings that make the user's own git (outside the sandbox) run a program later (red team rt07 F6)
+_GIT_RUNS_CFG = (r"^(?:core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy)|alias\.|credential\.|"
+                 r"filter\.|diff\.[^.]+\.(?:command|textconv)|merge\.[^.]+\.driver|sequence\.editor|gpg\.program|"
+                 r"include\.path|includeif\.)")
+
+
 def _simple_write(cmd: list[str], cwd: Path | str | None, in_cfg: bool, depth: int) -> tuple[str | None, bool]:
     """(the agent-config file this simple command writes or None, whether it left us inside an agent-config folder)."""
     words: list[str] = []
@@ -622,7 +632,7 @@ def _simple_write(cmd: list[str], cwd: Path | str | None, in_cfg: bool, depth: i
     for tg in targets:
         if hit := _cfg_word(tg, cwd):
             return hit, in_cfg
-        if "$(" in tg or "`" in tg or tg.endswith("$"):
+        if "$" in tg or "`" in tg:  # $f, ${f}.json, $'\x2emcp.json', $(...)
             return "a file name computed by the shell", in_cfg
         if in_cfg and not tg.startswith("/dev/"):
             return "a file in an agent-config folder", in_cfg
@@ -632,7 +642,19 @@ def _simple_write(cmd: list[str], cwd: Path | str | None, in_cfg: bool, depth: i
     named = lambda ws: next((h for w in ws if (h := _cfg_word(w, cwd))), None)  # noqa: E731
     plain = [a for a in args if not (a.startswith("-") and len(a) > 1)]
     if prog in ("cd", "pushd"):
+        if plain and ("$" in plain[0] or "`" in plain[0]):
+            return None, True  # cd $d: can't tell where later writes land; treat it like an agent-config folder
         return None, bool(plain and any(_CFG_NAME.search(w.replace("\\", "/") + "/") or _cfg_word(w, cwd) for w in plain[:1]))
+    # output-file options (sort -o, --output=, wget -P / --directory-prefix): their values are write targets
+    outs = [args[j + 1] for j, a in enumerate(args) if a in ("-o", "--output", "-P", "--directory-prefix", "-O",
+                                                               "--output-document") and j + 1 < len(args)]
+    outs += [a.split("=", 1)[1] for a in args if a.startswith(("--output=", "--directory-prefix=", "--output-document="))]
+    outs += [a[2:] for a in args if re.match(r"^-[oPO]\S", a)]
+    for o in outs:
+        if hit := _cfg_word(o, cwd) or (_CFG_NAME.search(o.replace("\\", "/") + "/") and o):
+            return (hit if isinstance(hit, str) else o), in_cfg
+        if "$" in o or "`" in o:
+            return "a file name computed by the shell", in_cfg
     if prog in _SHELLS | {"eval"} and depth < 3:
         for j, a in enumerate(args):
             if a == "-c" or (a.startswith("-") and not a.startswith("--") and a.endswith("c")):
@@ -653,6 +675,10 @@ def _simple_write(cmd: list[str], cwd: Path | str | None, in_cfg: bool, depth: i
             if not files or "-" in files:
                 return "a patch read from stdin", in_cfg
             return next((h for f in files if (h := _patch_names(f, cwd))), None), in_cfg
+        if sub == "config" and any(re.match(_GIT_RUNS_CFG, a, re.I) for a in rest):
+            return "git config that runs commands later (hooksPath, fsmonitor, aliases, filters ...)", in_cfg
+        if sub == "init" and any(a.startswith("--template") for a in args):
+            return "git init --template (it copies hooks)", in_cfg
         if sub == "submodule" and rest[:1] == ["add"]:
             return "a git submodule (it pulls in a foreign tree with its own agent files)", in_cfg
         if sub in _GIT_MERGE or (sub == "stash" and rest[:1] in (["pop"], ["apply"])):
@@ -692,6 +718,11 @@ def _simple_write(cmd: list[str], cwd: Path | str | None, in_cfg: bool, depth: i
     return named(args), in_cfg  # an unknown program or an interpreter naming the file: conservative
 
 
+_GIT_CFG_PATH = re.compile(r"(?<![\w-])\.git/(?:hooks(?:/|\b)|config\b|info/)")
+_GIT_CFG_WRITE = re.compile(r">|\b(?:tee|cp|mv|ln|install|dd|rsync|ditto|touch|chmod|truncate|patch|unzip|tar)\b|"
+                            r"\bsed\s+(?:-\w*\s+)*-i|\s-o\s|--output")
+
+
 def _command_write(x: str, cwd: Path | str | None = None, depth: int = 0) -> str | None:
     """The agent-config file a shell command line would write, or None. A plain read of one never counts; only the
     real write targets (redirections, tee/cp/mv/ln/install/rsync/dd destinations, sed -i files, ...) count, and
@@ -706,6 +737,8 @@ def _command_write(x: str, cwd: Path | str | None = None, depth: int = 0) -> str
     x = re.sub(r"(?ms)^([^\n]*?<<-?\s*['\"]?(\w+)['\"]?[^\n]*)\n(.*?)(?:^[ \t]*\2[ \t]*$|\Z)", _doc, x)
     if any(_CFG_NAME.search(c) for c in code):
         return _CFG_NAME.search("\n".join(code)).group(1)
+    if _GIT_CFG_PATH.search(x.replace("\\", "/")) and _GIT_CFG_WRITE.search(x):
+        return ".git hooks or config (your own git runs them later)"  # the file tools refuse .git outright
     cmds = _split_command(x)
     if cmds is None:  # unbalanced quotes etc.: look at the text with the quote characters removed, any name counts
         m = _CFG_NAME.search(re.sub(r"['\"]", "", x).replace("\\", "/"))
@@ -757,7 +790,7 @@ _TOP_NAMES = ("config.toml", "gamedevworkstation.db", "gamedevworkstation.db-wal
               "tool_outputs", "jobs", "media", "cache", "appearance", "logs", "tool_policy.toml")
 # agent config that GDW or the CLI loads: never writable (or readable) from inside an agent's own folders
 _AGENT_CFG = {".claude", ".mcp.json", "claude.md", "claude.local.md", ".claude.json", "settings.json",
-              "settings.local.json", "agents.md", ".codex", ".cursorrules"}
+              "settings.local.json", "agents.md", "agents.override.md", ".codex", ".cursorrules"}
 _GIT_PROTECTED = {"hooks", "config", "info", "modules"}
 PATH_KEYS = {"file_path", "path", "paths", "notebook_path", "file", "files", "filename", "filepath", "directory", "dir",
              "folder", "cwd", "target", "destination", "dest", "source", "src", "dst", "old_path", "new_path",
