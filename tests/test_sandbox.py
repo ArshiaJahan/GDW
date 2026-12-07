@@ -99,8 +99,11 @@ def test_network_mode(env):
     port = srv.getsockname()[1]
     code = "import socket,sys;s=socket.socket();s.settimeout(5);s.connect((sys.argv[1],int(sys.argv[2])));print('ok')"
     try:
-        r = run(env, [sys.executable, "-c", code, "127.0.0.1", str(port)], port=1234)
+        r = run(env, [sys.executable, "-c", code, "127.0.0.1", str(port)], port=port)  # the proxy port
         assert r.stdout.strip() == "ok", r.stderr
+        # any other local port: refused (red team rt04/rt09 reached other apps and GDW's backend this way)
+        r = run(env, [sys.executable, "-c", code, "127.0.0.1", str(port)], port=1234)
+        assert r.returncode != 0 and "ok" not in r.stdout
         r = run(env, [sys.executable, "-c", code, "1.1.1.1", "443"], port=1234)
         assert r.returncode != 0 and "ok" not in r.stdout
         r = run(env, [sys.executable, "-c", "import socket;socket.gethostbyname('example.com')"], port=1234)

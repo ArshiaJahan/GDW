@@ -218,7 +218,10 @@ class Commands:
             except Exception:  # noqa: BLE001 — decoys are an extra; the command still runs
                 log.warning("extra command environment failed", exc_info=True)
         argv = launch.wrap(shell_argv(launch.shell_command(cmd), default_shell()))
-        code, text, _ = await self.run_exec(jid, argv, cwd, timeout, env=launch.apply_env(env), display=cmd)
+        try:
+            code, text, _ = await self.run_exec(jid, argv, cwd, timeout, env=launch.apply_env(env), display=cmd)
+        finally:
+            launch.after_run()
         return code, text
 
     async def run_exec(self, jid: str, argv: list[str], cwd: Path, timeout: float = 120, *,

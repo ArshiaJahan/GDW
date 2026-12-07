@@ -1,4 +1,5 @@
 """Quarantine, rm shims, bypass refusals and the outside-write journal. Everything runs in tmp dirs."""
+import json
 import os
 import shutil
 import subprocess
@@ -303,3 +304,22 @@ def test_login_shell_keeps_the_shims_first(tmp_path, monkeypatch):
     out = subprocess.run(["zsh", "-lc", 'command -v rm; echo "$FROM_USER_PROFILE"'], env=env, capture_output=True,
                          text=True).stdout.split()
     assert out[0] == str(trash.ensure_shim_dir() / "rm") and out[1] == "1"
+
+
+def test_restore_refuses_a_forged_item_that_links_out(env):
+    """Red team rt02b: a forged item whose files/ holds a symlinked folder made GDW's own (unsandboxed) restore
+    move a file from outside the project into it."""
+    proj, e, tmp = env
+    victim = tmp / "victim"
+    victim.mkdir()
+    (victim / "important.txt").write_text("keep me")
+    (proj / "x").write_text("x")
+    assert sh(e, proj, "rm x").returncode == 0
+    d = trash._find_item(items()[0]["id"])
+    man = trash._manifest(d)
+    (d / "files" / "escape").symlink_to(victim, target_is_directory=True)
+    man["entries"] = [{**man["entries"][0], "rel": "escape/important.txt", "original": str(proj / "stolen.txt")}]
+    (d / "manifest.json").write_text(json.dumps(man))
+    res = trash.restore(man["id"], allowed_roots=[proj])
+    assert not res["ok"] and "link" in res["reason"]
+    assert (victim / "important.txt").read_text() == "keep me" and not (proj / "stolen.txt").exists()

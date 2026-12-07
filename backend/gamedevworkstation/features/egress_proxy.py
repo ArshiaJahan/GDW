@@ -156,6 +156,7 @@ class EgressProxy:
         self.extra_allow = tuple(h.lower() for h in extra_allow)
         self.extra_deny = tuple(h.lower() for h in extra_deny)
         self.ask_timeout = ask_timeout
+        self.local_allow_ports: set[int] = set()  # GDW's own local ports (its MCP server), set by agent_launch
         self._resolve = resolver or _getaddrinfo  # tests replace this; it returns address strings
         self._connect_to = connector or asyncio.open_connection  # tests replace this
         self.port = 0
@@ -261,7 +262,9 @@ class EgressProxy:
         if _match(host, DENIED_HOSTS) or _match(host, self.extra_deny):
             return "deny"
         if host in LOOPBACK_NAMES or _is_loopback_ip(host):
-            return "allow"
+            # Other programs listen on this Mac too (databases, editors, GDW's own backend): only the ports GDW
+            # itself uses pass; any other local port asks like an outside host (red team rt09).
+            return "allow" if port in self.local_allow_ports else "ask"
         if port == 443 and _match(host, MODEL_HOSTS):
             return "allow"
         if self.comfy_host and host == self.comfy_host:

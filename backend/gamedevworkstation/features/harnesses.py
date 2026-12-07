@@ -631,6 +631,7 @@ class Harnesses:
                                      run_id=run_id, effort=effort, ok=ok, error_kind="unknown_usage" if not ok and not u else None,
                                      latency_ms=int((time.monotonic() - t0) * 1000))
             await proc.wait()
+            launch.after_run()
             err = (await proc.stderr.read()).decode("utf-8", errors="replace")
         except asyncio.CancelledError:
             outcome = "cancelled"

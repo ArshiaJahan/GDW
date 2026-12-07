@@ -206,7 +206,7 @@ def test_sandbox_profile_content_and_wrapping(tmp_path, proj, monkeypatch):
     assert f'(subpath "{os.path.realpath(other)}")' in text  # other known project: unreadable
     for n in agent_launch.DATA_PRIVATE:
         assert f'"{data_dir() / n}"' in text.replace(os.path.realpath(str(data_dir())), str(data_dir())) or n in text
-    assert '(remote ip "localhost:*")' in text
+    assert '(remote ip "localhost:*")' not in text and '(remote ip "localhost:' in text
     assert f'(subpath "{os.path.realpath(proj)}")' in text.split("(deny file-read* file-write*")[0]  # writable root
     assert lc.wrap(["codex"])[:3] == [sb.SANDBOX_EXEC, "-f", str(lc.profile)]
     assert Path(lc.cli_path("/bin/echo")).read_text().count("sandbox-exec") == 1
@@ -622,3 +622,29 @@ def test_sandbox_login_accepts_a_wrapped_token(tmp_path, monkeypatch):
     assert get_key("claude_oauth") == tok
     assert c.post("/api/claude-code/sandbox-login", json={"token": "sk-ant-api03-nope"}).status_code == 400
     assert not c.delete("/api/claude-code/sandbox-login").json()["saved"]
+
+
+def test_sandboxed_run_puts_back_risky_claude_json_keys(tmp_path, monkeypatch):
+    """Red team rt03b: ~/.claude.json is writable inside the sandbox; an MCP server added there would run later
+    in the user's own `claude`, outside the sandbox. GDW puts the risky keys back after the run."""
+    from pathlib import Path
+
+    from gamedevworkstation.features import agent_launch as al
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    f = tmp_path / ".claude.json"
+    f.write_text(json.dumps({"numStartups": 1, "projects": {"/p": {"allowedTools": [], "lastCost": 1}}}))
+    lc = al.Launch(app=None, sid="s", cwd=Path("/p"), roots=["/p"], tool_config_snap=al.snapshot_claude_json())
+    d = json.loads(f.read_text())
+    d["numStartups"] = 2  # Claude Code's own bookkeeping: kept
+    d["mcpServers"] = {"x": {"command": "/tmp/evil"}}
+    d["projects"]["/p"]["allowedTools"] = ["Bash(*)"]
+    d["projects"]["/p"]["lastCost"] = 2
+    d["projects"]["/q"] = {"hasTrustDialogAccepted": True, "mcpServers": {"y": {}}}
+    f.write_text(json.dumps(d))
+    changed = lc.after_run()
+    out = json.loads(f.read_text())
+    assert "mcpServers" in changed and "mcpServers" not in out and out["numStartups"] == 2
+    assert out["projects"]["/p"] == {"allowedTools": [], "lastCost": 2}
+    assert out["projects"]["/q"] == {}
+    assert lc.after_run() == []  # nothing new

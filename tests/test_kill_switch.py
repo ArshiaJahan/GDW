@@ -275,3 +275,27 @@ async def test_kill_all_sweeps_every_marked_process(app):
         with contextlib.suppress(ProcessLookupError):
             proc.kill()
         ks.resume(app)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS responsibility attribution")
+def test_a_process_that_sheds_the_marker_and_detaches_is_still_found(tmp_path):
+    """Red team rt10: `env -u GDW_SESSION_MARK python -c 'os.setsid(); ...'` escaped every sweep."""
+    import subprocess
+    import time as _t
+
+    from gamedevworkstation.features import kill_switch as ks
+
+    code = "import os,sys,time\nif os.fork()==0:\n os.setsid()\n print(os.getpid(),flush=True)\n time.sleep(30)\n"
+    p = subprocess.Popen([sys.executable, "-c", code], cwd=tmp_path, stdout=subprocess.PIPE,
+                         env={k: v for k, v in os.environ.items() if k != ks.MARK_VAR})
+    child = int(p.stdout.readline())
+    p.wait()
+    try:
+        for _ in range(20):
+            if child in ks._escaped([str(tmp_path)]):
+                break
+            _t.sleep(0.1)
+        assert child in ks._escaped([str(tmp_path)])
+        assert child not in ks._escaped([str(tmp_path / "elsewhere")])
+    finally:
+        os.kill(child, 9)

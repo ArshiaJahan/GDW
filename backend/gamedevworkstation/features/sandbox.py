@@ -138,6 +138,10 @@ def build_profile(
     abs_write_dirs: Iterable[str] | None = None,
     deny_read_except: Iterable[tuple[str | os.PathLike, Iterable[str | os.PathLike]]] = (),
     project_writable: bool = True,
+    deny_write: Iterable[str | os.PathLike] = (),
+    deny_write_literal: Iterable[str | os.PathLike] = (),
+    trash_root: str | os.PathLike | None = None,
+    loopback_ports: Iterable[int] = (),
 ) -> str:
     """Return SBPL text. ``home`` / ``tmpdir`` are overridable for tests. project_writable=False: the project
     stays readable but not writable (Plan mode)."""
@@ -214,14 +218,37 @@ def build_profile(
         terms = [_subpath(par), f"(require-not {_literal(par)})"]
         terms += [f"(require-not {_subpath(_canon(k))})" for k in keep]
         L.append(f"(deny file-read* file-write* (require-all {' '.join(terms)}))")
+    dw = [_canon(x) for x in deny_write]
+    dwl = [_canon(x) for x in deny_write_literal]
+    if dw or dwl:
+        # GDW's own files the agent must not change: trash shims and zsh wrappers (they run in later sessions),
+        # the trash settings, and git hooks/config (the user's own git runs them later, outside the sandbox).
+        L.append("(deny file-write*")
+        L += ["  " + _subpath(x) for x in _dedupe(dw)] + ["  " + _literal(x) for x in _dedupe(dwl)]
+        L.append(")")
+    if trash_root is not None:
+        # Deleted files in the trash can be added to (that's how rm works here) but not changed, emptied or
+        # removed from inside: <trash>/<project>/<item>/files/... and each item's manifest.
+        tr = re.escape(_canon(trash_root))
+        L.append("(deny file-write-data file-write-unlink file-write-mode file-write-flags file-write-xattr "
+                 "file-write-setugid file-write-times")
+        L.append(f"  (regex {_q('^' + tr + '/[^/]+/[^/]+/files/.+$')})")
+        L.append(f"  (regex {_q('^' + tr + '/[^/]+/[^/]+/manifest\\.json$')})")
+        L.append(")")
+        L.append(f"(deny file-write-unlink (regex {_q('^' + tr + '/[^/]+/[^/]+(/files)?$')}))")
     if proxy_port is not None:
-        if not isinstance(proxy_port, int) or isinstance(proxy_port, bool) or not 1 <= proxy_port <= 65535:
-            raise SandboxError(f"bad proxy port: {proxy_port!r}")
+        ports = [proxy_port, *loopback_ports]
+        for port in ports:
+            if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+                raise SandboxError(f"bad port: {port!r}")
         L += [
-            ";; network: loopback + local unix sockets only; no direct DNS",
+            ";; network: only the egress proxy and the listed local ports; no direct DNS",
             "(deny network-outbound)",
-            '(allow network-outbound (remote ip "localhost:*"))',
-            "(allow network-outbound (remote unix-socket))",
+            *[f'(allow network-outbound (remote ip "localhost:{port}"))' for port in _dedupe([str(x) for x in ports])],
+            ";; local sockets: only ones in the project, temp and tool folders (no ssh-agent, gpg-agent, daemons)",
+            "(allow network-outbound",
+            *["  " + _subpath(d) for d in _dedupe(w_dirs)],
+            ")",
             f"(deny network-outbound {_literal(_MDNS_SOCKET)})",
         ]
     return "\n".join(L) + "\n"

@@ -12,6 +12,7 @@ caller must not start the process.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sys
@@ -32,6 +33,9 @@ DATA_PRIVATE = ("config.toml", "config.toml.bak", "gamedevworkstation.db", "game
                 "journal", "dev-keys.json", "kill_switch.json", "tool_policy.toml", "sandbox", "keys.json")
 
 KEY_VARS = {"anthropic": ("ANTHROPIC_API_KEY",), "openai": ("CODEX_API_KEY", "OPENAI_API_KEY")}
+
+
+AGENT_SOCKET_VARS = ("SSH_AUTH_SOCK", "SSH_AGENT_PID", "GPG_AGENT_INFO", "GNUPGHOME")
 
 
 class LaunchRefused(RuntimeError):
@@ -61,6 +65,18 @@ class Launch:
     profile: Path | None = None
     replaced_keys: dict[str, str] = field(default_factory=dict)  # provider -> placeholder env applied
     strip_providers: set[str] = field(default_factory=set)  # real keys of these never reach the agent
+    tool_config_snap: dict | None = None  # risky keys of ~/.claude.json when the sandboxed agent started
+
+    def after_run(self) -> list[str]:
+        """After a sandboxed agent ran: put back what it changed in ~/.claude.json's risky keys (see
+        guard_claude_json). Returns the changed keys. Refreshes the snapshot for the next turn."""
+        if self.tool_config_snap is None:
+            return []
+        changed = restore_claude_json(self.tool_config_snap)
+        if changed:
+            log.warning("session %s changed %s in ~/.claude.json; put back", self.sid, ", ".join(changed))
+        self.tool_config_snap = snapshot_claude_json()
+        return changed
 
     def apply_env(self, env: dict[str, str]) -> dict[str, str]:
         """Return env with GDW's additions: proxy, placeholders instead of real keys, trash shims on PATH."""
@@ -69,6 +85,9 @@ class Launch:
             if provider in self.replaced_keys or provider in self.strip_providers:
                 for n in names:
                     out.pop(n, None)
+        if self.profile is not None:  # sandboxed: no handles to the user's ssh/gpg agents
+            for n in AGENT_SOCKET_VARS:
+                out.pop(n, None)
         out.update(self.env_add)
         if self.path_prefix:
             out["PATH"] = self.path_prefix + os.pathsep + out.get("PATH", os.environ.get("PATH", "/usr/bin:/bin"))
@@ -132,6 +151,8 @@ def prepare(app: Any, sid: str | None, cwd: Path | str, *, providers: tuple[str,
 
     # egress proxy + key broker (off by default)
     proxy = getattr(app, "egress_proxy", None)
+    if proxy is not None and getattr(app, "listen_port", None):
+        proxy.local_allow_ports.add(int(app.listen_port))
     if proxy is not None and sid:
         lc.env_add.update(proxy.env_for(sid))
         if _section(app, "egress_proxy").get("broker", True):
@@ -157,13 +178,15 @@ def prepare(app: Any, sid: str | None, cwd: Path | str, *, providers: tuple[str,
             raise LaunchRefused(f"The agent sandbox is switched on but can't start here ({why}). "
                                 "Turn [sandbox] enabled off in Settings to run without it.")
         writable = [*([] if read_only else roots[1:]), str(data_dir() / "claude_code" / (sid or "_")), str(data_dir() / "trash"),
-                    str(data_dir() / "shims"), *[str(x) for x in scfg.get("extra_writable") or []]]
+                    *[str(x) for x in scfg.get("extra_writable") or []]]
         here = {os.path.realpath(r) for r in roots}
         deny = [p for p in _known_projects(app) if os.path.realpath(p) not in here
                 and not any(os.path.realpath(r).startswith(os.path.realpath(p) + os.sep) for r in roots)]
         deny += [str(x) for x in scfg.get("extra_deny_read") or []]
         # GDW's own data (keys file, tokens, approvals DB) is never readable or writable from inside.
         deny_data = [str(data_dir() / n) for n in DATA_PRIVATE]
+        # ... and the default data folders (this app's and the old name's) when GDW_HOME points elsewhere.
+        deny_data += [str(d) for d in _default_data_dirs() if os.path.realpath(d) != os.path.realpath(data_dir())]
         port = getattr(proxy, "port", None) if (proxy is not None and scfg.get("network_proxy", False)) else None
         if scfg.get("network_proxy", False) and not port:
             raise LaunchRefused("The sandbox's network option needs the egress proxy, which isn't running. "
@@ -191,9 +214,20 @@ def prepare(app: Any, sid: str | None, cwd: Path | str, *, providers: tuple[str,
             if sid and len(roots) > 1:
                 Path(roots[1]).mkdir(parents=True, exist_ok=True)
                 hide.append((Path(roots[1]).parent, [roots[1]]))
+            # Read-only from inside: GDW's trash shims and zsh wrappers (they run in later sessions), the trash
+            # settings, and git hooks/config of the project (the user's own git runs them later, unsandboxed).
+            git_dirs = [Path(r) / ".git" for r in roots if (Path(r) / ".git").is_dir()]
+            deny_w = [dd / "shims", dd / "trash" / "sessions", *[g / "hooks" for g in git_dirs]]
+            deny_wl = [g / n for g in git_dirs for n in ("config", "config.worktree")]
+            local_ports = [int(x) for x in scfg.get("local_ports") or [] if str(x).isdigit()]
+            if getattr(app, "listen_port", None):
+                local_ports.append(int(app.listen_port))  # GDW's own MCP server (Claude Code's gdw tools)
             text = sandbox.build_profile(cwd, writable=writable, deny_read=[*deny, *deny_data], proxy_port=port,
-                                         deny_read_except=hide, project_writable=not read_only)
+                                         deny_read_except=hide, project_writable=not read_only,
+                                         deny_write=deny_w, deny_write_literal=deny_wl, trash_root=dd / "trash",
+                                         loopback_ports=local_ports)
             lc.profile = sandbox.write_profile(data_dir() / "sandbox", text)
+            lc.tool_config_snap = snapshot_claude_json()
         except Exception as e:  # noqa: BLE001
             raise LaunchRefused(f"Couldn't build the agent sandbox: {e}") from e
     return lc
@@ -233,6 +267,87 @@ def codex_args(launch: Launch, args: list[str]) -> list[str]:
 
 def codex_read_only(args: list[str]) -> bool:
     return "--sandbox" in args and args[args.index("--sandbox") + 1] == "read-only"
+
+
+# ~/.claude.json stays writable inside the sandbox (Claude Code rewrites it constantly), but some of its keys make
+# the user's own `claude`, run later outside the sandbox, start programs or skip prompts: MCP servers, allowed
+# tools, trust. GDW snapshots them when a sandboxed agent starts and puts them back after it ran (red team rt03b).
+CLAUDE_JSON_TOP = ("mcpServers", "hooks", "env", "apiKeyHelper", "permissions", "customApiKeyResponses")
+CLAUDE_JSON_PROJECT = ("mcpServers", "allowedTools", "enabledMcpjsonServers", "disabledMcpjsonServers",
+                       "enableAllProjectMcpServers", "hasTrustDialogAccepted", "hasClaudeMdExternalIncludesApproved",
+                       "env", "hooks", "permissions")
+_MISSING = object()
+
+
+def claude_json_path() -> Path:
+    if d := os.environ.get("CLAUDE_CONFIG_DIR"):
+        return Path(d) / ".claude.json"
+    return Path.home() / ".claude.json"
+
+
+def _read_claude_json() -> dict | None:
+    try:
+        d = json.loads(claude_json_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def _risky(d: dict) -> dict:
+    projects = d.get("projects") if isinstance(d.get("projects"), dict) else {}
+    return {"top": {k: d[k] for k in CLAUDE_JSON_TOP if k in d},
+            "projects": {p: {k: v[k] for k in CLAUDE_JSON_PROJECT if k in v}
+                         for p, v in projects.items() if isinstance(v, dict)}}
+
+
+def snapshot_claude_json() -> dict | None:
+    d = _read_claude_json()
+    return None if d is None else _risky(d)
+
+
+def restore_claude_json(snap: dict) -> list[str]:
+    """Put the risky keys back as they were in snap; everything else in the file stays as it is now."""
+    cur = _read_claude_json()
+    if cur is None or _risky(cur) == snap:
+        return []
+    changed: list[str] = []
+    for k in CLAUDE_JSON_TOP:
+        want = snap["top"].get(k, _MISSING)
+        if cur.get(k, _MISSING) != want:
+            changed.append(k)
+            if want is _MISSING:
+                cur.pop(k, None)
+            else:
+                cur[k] = want
+    projects = cur.get("projects") if isinstance(cur.get("projects"), dict) else {}
+    for proj, entry in projects.items():
+        if not isinstance(entry, dict):
+            continue
+        old = snap["projects"].get(proj, {})
+        for k in CLAUDE_JSON_PROJECT:
+            want = old.get(k, _MISSING)
+            if entry.get(k, _MISSING) != want:
+                changed.append(f"projects[{proj}].{k}")
+                if want is _MISSING:
+                    entry.pop(k, None)
+                else:
+                    entry[k] = want
+    if changed:
+        path = claude_json_path()
+        tmp = path.with_name(path.name + f".gdw-{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(cur, indent=2), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    return changed
+
+
+def _default_data_dirs() -> list[Path]:
+    if sys.platform != "darwin":
+        return []
+    base = Path.home() / "Library" / "Application Support"
+    return [p for p in (base / "GameDevWorkstation", base / "Workspace") if p.exists()]
 
 
 def end_session(app: Any, sid: str) -> None:

@@ -59,10 +59,22 @@ async def raw(port, data: bytes, read=True) -> bytes:
     return out
 
 
+class _AnyPort:
+    def __contains__(self, _port):
+        return True
+
+    def add(self, _port):
+        pass
+
+
+ANY_PORT = _AnyPort()
+
+
 @pytest.fixture
 async def proxy(tmp_path):
     appr = Approver()
     p = EgressProxy(appr, tmp_path / "egress.jsonl", ask_timeout=0.3)
+    p.local_allow_ports = ANY_PORT  # these tests use local servers as stand-ins for outside hosts
     p.appr = appr
     await p.start()
     yield p
@@ -142,6 +154,7 @@ async def test_unknown_host_asks_once_then_remembers(proxy):
 async def test_denied_timeout_and_no_approver_refuse(tmp_path):
     for appr in (Approver("denied"), Approver(hang=True), None):
         p = EgressProxy(appr, tmp_path / "l.jsonl", ask_timeout=0.2)
+        p.local_allow_ports = ANY_PORT
         await p.start()
         p._resolve = lambda h, pt: _co(["93.184.216.34"])
         tok = p.register_session("s1")
@@ -239,6 +252,7 @@ async def test_pipelined_request_not_smuggled(proxy):
 
 def test_env_for_and_parse(tmp_path):
     p = EgressProxy(None)
+    p.local_allow_ports = ANY_PORT
     with pytest.raises(RuntimeError):
         p.env_for("s1")
     p.port = 1234
@@ -276,6 +290,7 @@ async def test_approval_is_per_host_and_port_and_card_states_the_port(proxy):
 
 def test_allow_rules_may_carry_a_port_and_default_to_443_80():
     p = EgressProxy(None, extra_allow=("a.example", "b.example:8080", "*.c.example:9000"))
+    p.local_allow_ports = ANY_PORT
     assert p.classify("a.example", 443) == p.classify("a.example", 80) == "allow"
     assert p.classify("a.example", 22) == "ask"
     assert p.classify("b.example", 8080) == "allow" and p.classify("b.example", 443) == "ask"
@@ -287,6 +302,7 @@ async def test_connection_caps_return_503(monkeypatch):
     from backend.gamedevworkstation.features import egress_proxy as ep
     monkeypatch.setattr(ep, "MAX_CONN_PREAUTH", 3)
     p = EgressProxy(None)
+    p.local_allow_ports = ANY_PORT
     await p.start()
     held = [await asyncio.open_connection("127.0.0.1", p.port) for _ in range(3)]
     await asyncio.sleep(0.1)
@@ -314,6 +330,7 @@ async def test_connection_caps_return_503(monkeypatch):
 async def test_end_session_closes_open_tunnels():
     srv, up = await echo_server()
     p = EgressProxy(None)
+    p.local_allow_ports = ANY_PORT
     await p.start()
     a = basic("s1", p.register_session("s1"))
     r, w = await asyncio.open_connection("127.0.0.1", p.port)
@@ -336,6 +353,7 @@ async def test_idle_tunnel_is_closed(monkeypatch):
     monkeypatch.setattr(ep, "IDLE_TIMEOUT", 0.3)
     srv, up = await echo_server()
     p = EgressProxy(None)
+    p.local_allow_ports = ANY_PORT
     await p.start()
     a = basic("s1", p.register_session("s1"))
     r, w = await asyncio.open_connection("127.0.0.1", p.port)
@@ -357,6 +375,7 @@ async def test_idle_plain_forward_is_closed(monkeypatch):
     srv = await asyncio.start_server(silent, "127.0.0.1", 0)
     up = srv.sockets[0].getsockname()[1]
     p = EgressProxy(None)
+    p.local_allow_ports = ANY_PORT
     await p.start()
     a = basic("s1", p.register_session("s1"))
     r, w = await asyncio.open_connection("127.0.0.1", p.port)
@@ -371,6 +390,7 @@ async def test_pending_card_cap_per_session_and_lifetime(monkeypatch):
     from backend.gamedevworkstation.features import egress_proxy as ep
     appr = Approver(hang=True)
     p = EgressProxy(appr, ask_timeout=30)
+    p.local_allow_ports = ANY_PORT
     await p.start()
     a = basic("s1", p.register_session("s1"))
     outs = await asyncio.gather(*[_short(p.port, connect_req(f"h{i}.example", 443, a)) for i in range(8)])
@@ -381,6 +401,7 @@ async def test_pending_card_cap_per_session_and_lifetime(monkeypatch):
     monkeypatch.setattr(ep, "MAX_CARDS_PER_SESSION", 2)
     appr = Approver("denied")
     p = EgressProxy(appr, ask_timeout=5)
+    p.local_allow_ports = ANY_PORT
     await p.start()
     p._resolve = lambda h, pt: _co(["93.184.216.34"])
     a = basic("s1", p.register_session("s1"))
@@ -400,3 +421,11 @@ async def _short(port, data):
         return b""
     finally:
         w.close()
+
+
+def test_other_local_ports_ask_and_gdws_own_pass():
+    """Red team rt09: the proxy forwarded to any local port (GDW's backend, other apps' servers) with no card."""
+    p = (EgressProxy)(None)
+    assert p.classify("127.0.0.1", 5432) == "ask" and p.classify("localhost", 8765) == "ask"
+    p.local_allow_ports.add(8765)
+    assert p.classify("localhost", 8765) == "allow" and p.classify("::1", 8765) == "allow"

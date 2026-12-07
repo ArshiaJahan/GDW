@@ -244,6 +244,7 @@ enabled = false                     # macOS: run every agent (Claude Code, Codex
 network_proxy = false               # with the sandbox: no direct network at all, every connection goes through the egress proxy (needs [egress_proxy] enabled)
 extra_writable = []                 # more folders agents may write to
 extra_deny_read = []                # more folders agents may not read
+local_ports = []                    # with network_proxy: local ports agents may connect to directly (e.g. [5173] for a dev server); GDW's own port is always allowed, other local ports go through the proxy and ask
 
 [egress_proxy]
 enabled = false                     # agent traffic goes through a local proxy: model APIs and ComfyUI pass, every other host asks once per session; private and cloud-metadata addresses are always refused

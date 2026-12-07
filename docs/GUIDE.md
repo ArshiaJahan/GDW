@@ -1251,6 +1251,10 @@ and small setup scripts that install, PEP 723 inline script dependencies, lockfi
 MCP tools ask too. A lockfile that changed during the turn never counts as "already listed".
 In Auto mode, a package that the registry check found established installs without a card: it exists, isn't brand
 new, has normal downloads, has no lookalike name and comes from the default registry. Anything flagged still asks.
+So does any install that could fetch from somewhere else: an index, registry or source option
+(`--index-url`, `--registry`, `-i`, `-e`, `--path`, `--git`), a URL, a `git+` spec or a local path, and source
+variables set in the command (`PIP_INDEX_URL=`, `UV_INDEX_URL=`, `NPM_CONFIG_REGISTRY=`, `GOPROXY=` and the like).
+The registry check looked the name up on the public registry, not on the source the command would really use.
 
 - **Turn off:** `[package_gate] enabled = false`; `lookups = false` skips the registry checks; `allow` lists names
   that never ask.
@@ -1308,6 +1312,23 @@ proxy below.
   placeholder and the proxy adds the real token to each request; without the proxy, Claude Code holds the token
   itself. With the sandbox on and no token saved, a Claude Code session says what to do instead of starting.
 - **Fails closed:** if the sandbox is on but can't start, the agent doesn't start.
+- **GDW's own files stay out of reach:** agents can add to the trash (that's how their `rm` works) but can't
+  change, empty or remove what's already in it, or its settings. They can't change the trash shims or the zsh
+  wrappers either. In the project, `.git/hooks` and `.git/config` are read-only, so a planted hook or
+  `core.fsmonitor` can't run later in your own git. Commits, branches and the rest of git work as usual;
+  `git push -u` and `git config` in the project need the sandbox off.
+- **`~/.claude.json`:** Claude Code needs to write it all the time, so it stays writable. After every sandboxed
+  run, GDW puts back any change to its MCP servers, allowed tools, trust and hook settings, so a planted MCP server
+  can't run later in your own `claude`. A change you make yourself in that window is reverted too, and logged.
+- **Restores:** a trash item is only put back through folders that really belong to it. A symlink planted in the
+  trash can't make GDW (which runs outside the sandbox) move a file from somewhere else.
+- **Local network, with `network_proxy`:** agents may connect directly only to the proxy and GDW's own port.
+  Every other local port goes through the proxy and asks like an outside host, or add it to
+  `[sandbox] local_ports` (for example a dev server your agent tests against). Unix sockets work only inside the
+  project, temp and tool folders, so your ssh and gpg agents and other daemons are out of reach. The
+  `SSH_AUTH_SOCK` and GPG agent variables are removed from sandboxed agents.
+- **Kill switch:** a process that removes GDW's session marker and detaches is still found. macOS records which
+  app is responsible for every process, so detached processes GDW's app started are stopped too.
 - **Codex:** macOS can't start a sandbox inside another one, so under GDW's sandbox Codex runs with its own sandbox
   off and GDW's confines it instead. In Plan the project is read-only, just as Codex's `read-only` would make it.
 Inside the sandbox, agents also can't attach a debugger to other programs. They can't change app preferences

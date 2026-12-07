@@ -389,6 +389,7 @@ class Proc:
         self.inited = False
         self.starting = True
         self.hook_ok = False
+        self.launch = None  # agent_launch.Launch (sandbox: ~/.claude.json guard after each turn)
         self.token, self.billing = token, billing
         self.fatal_error: str | None = None
         self._write_lock = asyncio.Lock()
@@ -1556,6 +1557,8 @@ class ClaudeCode:
             raise
         finally:
             app.jobs.finish(jid, status)
+            if status != "done" and (lc := getattr(self.procs.get(sid), "launch", None)) is not None:
+                lc.after_run()  # failed or stopped turns too (a done turn did it in _after_turn)
 
     async def _queue_behind_implicit(self, sid: str) -> None:
         """Hold a user message back while the CLI finishes work it started itself.
@@ -1684,6 +1687,8 @@ class ClaudeCode:
         """Central-doc mode: ask for the updated central doc and save it. Skipper mode: ask for a handoff (the
         central doc, when both are on), save it, end this Claude Code conversation and start a fresh one that
         begins from the handoff, ready for the next message."""
+        if (lc := getattr(proc, "launch", None)) is not None:
+            lc.after_run()  # sandboxed: put back risky ~/.claude.json keys the turn changed
         s = self.app.store.get(sid)
         if not s or s.get("deleted"):
             return
@@ -1802,6 +1807,7 @@ class ClaudeCode:
             CHILDREN.track(proc.pid, "claude_code")
             billing = "api" if (self.probe.cached() or {}).get("bills_api") else "subscription"
             p = Proc(self, sid, proc, sig, cc_session, mcp_file, resumed=bool(resume), token=token, billing=billing)
+            p.launch = launch
             self.procs[sid] = p
             if require_hook:
                 info = await p.request({"subtype": "initialize", "hooks": {"PreToolUse": [{

@@ -79,9 +79,18 @@ def connect_req(host, port, auth=None, extra=""):
     return (h + "\r\n").encode()
 
 
+class _AnyPort:
+    def __contains__(self, _port):
+        return True
+
+    def add(self, _port):
+        pass
+
+
 async def mk(approver=None, resolver=None, **kw):
     spy = Spy()
     p = EgressProxy(approver, kw.pop("log_path", None), connector=spy, resolver=resolver, **kw)
+    p.local_allow_ports = _AnyPort()  # local test servers stand in for outside hosts
     await p.start()
     tok = p.register_session("s1")
     return p, spy, basic("s1", tok)
@@ -145,6 +154,7 @@ async def test_loopback_literals_are_the_only_numeric_forms_allowed_without_a_ca
 
 def test_trailing_dots_case_and_lookalikes_cannot_dodge_deny_or_allow_rules():
     p = EgressProxy(Approver("approved"))
+    p.local_allow_ports = _AnyPort()
     for h in ("statsig.com.", "STATSIG.com", "a.statsig.com..", "x.sentry.io.", "statsig.anthropic.com."):
         host, port = ep.parse_hostport(h + ":443")
         assert p.classify(host, port) == "deny", h
@@ -215,6 +225,7 @@ async def test_pipelined_second_request_to_a_forbidden_host_is_never_forwarded()
     srv = await asyncio.start_server(handle, "127.0.0.1", 0)
     up = srv.sockets[0].getsockname()[1]
     p = EgressProxy(None)
+    p.local_allow_ports = _AnyPort()
     await p.start()
     auth = basic("s1", p.register_session("s1"))
     two = (f"GET http://127.0.0.1:{up}/a HTTP/1.1\r\nProxy-Authorization: {auth}\r\n\r\n"
@@ -241,6 +252,7 @@ async def test_forward_strips_upgrade_and_proxy_auth_and_rejects_smuggling_frami
     srv = await asyncio.start_server(handle, "127.0.0.1", 0)
     up = srv.sockets[0].getsockname()[1]
     p = EgressProxy(None)
+    p.local_allow_ports = _AnyPort()
     await p.start()
     auth = basic("s1", p.register_session("s1"))
     await raw(p.port, (f"GET http://127.0.0.1:{up}/ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
@@ -329,6 +341,7 @@ async def test_revoking_a_session_closes_its_open_tunnels():
     srv = await asyncio.start_server(echo, "127.0.0.1", 0)
     up = srv.sockets[0].getsockname()[1]
     p = EgressProxy(None)
+    p.local_allow_ports = _AnyPort()
     await p.start()
     auth = basic("s1", p.register_session("s1"))
     r, w = await asyncio.open_connection("127.0.0.1", p.port)
@@ -391,6 +404,7 @@ async def bsetup(handler, **kw):
     broker = CredBroker(key_lookup=lambda p, prof: REAL, upstreams={"anthropic": f"http://127.0.0.1:{up}",
                                                                     "openai": f"http://127.0.0.1:{up}"}, **kw)
     proxy = EgressProxy(None, broker=broker)
+    proxy.local_allow_ports = _AnyPort()
     await proxy.start()
     return srv, proxy, broker, seen
 
@@ -521,6 +535,7 @@ async def test_key_split_across_stream_chunks_is_still_redacted():
 async def test_env_handed_to_agents_never_contains_the_real_key():
     broker = CredBroker(key_lookup=lambda p, prof: REAL)
     p = EgressProxy(None, broker=broker)
+    p.local_allow_ports = _AnyPort()
     await p.start()
     env = {**p.env_for("s1"), **broker.env_for("s1", "anthropic"), **broker.env_for("s1", "openai")}
     assert REAL not in json.dumps(env)

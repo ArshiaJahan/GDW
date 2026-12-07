@@ -708,6 +708,7 @@ class SubagentManager:
             await proc.wait()
             ok = True
         finally:
+            launch.after_run()
             app.jobs.procs.pop(sub.job_id, None)
             if not ok and proc.returncode is None:
                 from ..services import _kill_tree

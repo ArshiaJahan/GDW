@@ -1722,6 +1722,29 @@ async def pre_tool_reason(app: Any, sid: str, name: str, inp: dict | None, cwd: 
         _TURN.reset(toks[1])
 
 
+# Anything in an install command that can change WHERE a package comes from. Such a command is never "clean"
+# (Auto would install it without a card): the registry check looked up the name on the public registry, not on
+# the source the command actually uses (red team rt07: PIP_INDEX_URL=..., pipx --index-url, -e ./evil, git+...).
+_SOURCE_VARS = re.compile(
+    r"(?:^|[\s;&|(`])(?:export\s+)?(?:PIP_(?:INDEX_URL|EXTRA_INDEX_URL|FIND_LINKS|TRUSTED_HOST|CONFIG_FILE|NO_INDEX)"
+    r"|UV_(?:INDEX_URL|EXTRA_INDEX_URL|INDEX|DEFAULT_INDEX|FIND_LINKS|CONFIG_FILE|INDEX_STRATEGY)|POETRY_\w*REPOSITOR\w*"
+    r"|PDM_\w*SOURCE\w*|(?:npm|NPM)_CONFIG_(?:REGISTRY|USERCONFIG|GLOBALCONFIG)|(?:npm|NPM)_CONFIG_@[\w-]+:REGISTRY"
+    r"|YARN_(?:REGISTRY|NPM_REGISTRY_SERVER|RC_FILENAME)|BUN_CONFIG_REGISTRY|PNPM_\w*REGISTRY\w*|GEM_(?:SOURCE|HOST)"
+    r"|BUNDLE_\w*(?:MIRROR|SOURCE)\w*|HOMEBREW_(?:BOTTLE_DOMAIN|API_DOMAIN|ARTIFACT_DOMAIN|BREW_GIT_REMOTE|CORE_GIT_REMOTE)"
+    r"|CARGO_(?:REGISTRIES_\w+|HOME|REGISTRY_\w+|SOURCE_\w+)|NUGET_\w*SOURCE\w*|GOPROXY|GONOSUMDB|GOFLAGS|GOPRIVATE"
+    r"|GONOSUMCHECK|GOINSECURE)=")
+_SOURCE_OPTS = re.compile(
+    r"(?:^|\s)(?:--(?:index-url|extra-index-url|find-links|trusted-host|index|default-index|registry|source|"
+    r"sources|path|git|branch|tag|rev|editable|no-index|config-file|userconfig|pip-args|spec|from|url|repo|"
+    r"repository|mirror|insecure)\b|-[eif](?:\s|$)|-[eif]\S)")
+_SOURCE_TOKENS = re.compile(r"(?:://|\bgit\+|\bgit@|\bfile:|\blink:|\bportal:|\bworkspace:|\bnpm:|"
+                            r"(?:^|[\s=@])\.{0,2}/|(?:^|\s)~/|\.(?:whl|tar\.gz|tgz|zip|gem|nupkg)\b)")
+
+
+def source_redirected(cmds: list[str]) -> bool:
+    return any(_SOURCE_VARS.search(c) or _SOURCE_OPTS.search(c) or _SOURCE_TOKENS.search(c) for c in cmds)
+
+
 async def _pre_tool_reason(c: dict[str, Any], sid: str, name: str, inp: dict, cwd_s: str | None
                            ) -> tuple[str, str] | None:
     try:
@@ -1753,7 +1776,8 @@ async def _pre_tool_reason(c: dict[str, Any], sid: str, name: str, inp: dict, cw
             return (REFUSE, "Refused: " + " ".join(refusals) + " A package name that doesn't exist is usually one the "
                     "model invented (\"slopsquatting\"): anyone can register it later with malware inside. Check "
                     "the spelling, or ask the user which package they mean.")
-        clean = bool(new) and not notes and not tips and all(d.source == "registry" for d in new.values()) and all(
+        clean = bool(new) and not notes and not tips and not source_redirected(cmds) and all(
+            d.source == "registry" and not d.origin for d in new.values()) and all(
             ("a well-known package" in ln or ("exists on" in ln and "RISK" not in ln and "first published" in ln
                                                and "downloads/week" in ln)) for ln in lines)
         head = f"{len(new)} new dependenc{'y' if len(new) == 1 else 'ies'} would be added" if new else \

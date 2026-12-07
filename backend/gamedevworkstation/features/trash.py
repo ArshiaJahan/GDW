@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import uuid
 import re
 import secrets
 import shlex
@@ -211,7 +212,12 @@ def quarantine(paths: Iterable[str | Path], root: str | Path, sid: str = "", *, 
         try:
             os.rename(full, dest)
         except OSError:
-            shutil.move(full, str(dest))  # other volume: copy, then remove (symlinks stay links)
+            # Other volume: copy, then remove (symlinks stay links). The copy is written under .staging/ and
+            # then renamed into files/: inside the sandbox, files/ can be added to but never written or emptied.
+            stage = batch["dir"] / ".staging" / uuid.uuid4().hex
+            stage.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(full, str(stage))
+            os.rename(stage, dest)
         batch["entries"].append({"original": full, "rel": rel, "kind": kind, "size": total, "files": ents,
                                  "truncated": trunc,
                                  "sha256": ents[0]["sha256"] if kind == "file" and ents else None})
@@ -281,6 +287,16 @@ def restore(item_id: str, *, on_conflict: str = "refuse", trash: Path | None = N
         if bad:
             return {"ok": False, "restored": [], "conflicts": [],
                     "reason": "refusing to restore outside your projects: " + ", ".join(bad[:5])}
+    # A forged item can hold a symlinked folder (files/x -> anywhere): renaming files/x/secret would then move a
+    # file from outside into the project, done by this unsandboxed process. Every trash copy must sit under real
+    # folders of the item itself (the copy may itself be a symlink: that link is what gets moved back).
+    files_root = _real(d / "files")
+    escaping = [str(e.get("rel")) for e in man["entries"]
+                if not Path(_real(os.path.dirname(d / "files" / str(e.get("rel", ""))) or d / "files")).is_relative_to(files_root)
+                or ".." in Path(str(e.get("rel", ""))).parts or Path(str(e.get("rel", ""))).is_absolute()]
+    if escaping:
+        return {"ok": False, "restored": [], "conflicts": [],
+                "reason": "refusing to restore through a link out of the trash item: " + ", ".join(escaping[:5])}
     conflicts = [e["original"] for e in man["entries"] if os.path.lexists(e["original"])]
     if conflicts and on_conflict != "rename":
         return {"ok": False, "restored": [], "conflicts": conflicts,

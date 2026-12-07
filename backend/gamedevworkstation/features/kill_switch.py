@@ -253,6 +253,92 @@ def _roots(app, sid: str) -> set[int]:
     return pids
 
 
+# ------------------------------------------------------------------ escaped processes (macOS)
+# An agent can drop GDW_SESSION_MARK from its environment and setsid() away from its group: the marker and the
+# group/session sweeps then miss it (red team rt10). macOS still records the app *responsible* for every process
+# it spawned, and a process can't change that. Detached (ppid 1) processes GDW's app is responsible for, started
+# after GDW, are agent leftovers.
+
+_RESP = None
+
+
+def _responsible(pid: int) -> int | None:
+    global _RESP
+    if sys.platform != "darwin":
+        return None
+    try:
+        if _RESP is None:
+            import ctypes
+
+            fn = ctypes.CDLL("/usr/lib/system/libquarantine.dylib").responsibility_get_pid_responsible_for_pid
+            fn.restype, fn.argtypes = ctypes.c_int, [ctypes.c_int]
+            _RESP = fn
+        r = int(_RESP(int(pid)))
+    except Exception:  # noqa: BLE001 — older macOS: no attribution, the other sweeps still run
+        return None
+    return r if r > 0 else None
+
+
+def _cwd(pid: int) -> str | None:
+    """A process's working directory (macOS libproc PROC_PIDVNODEPATHINFO)."""
+    try:
+        import ctypes
+
+        lib = ctypes.CDLL("/usr/lib/libproc.dylib")
+        buf = ctypes.create_string_buffer(2352)
+        if lib.proc_pidinfo(int(pid), 9, ctypes.c_uint64(0), buf, 2352) <= 0:
+            return None
+        return buf.raw[152:152 + 1024].split(b"\0", 1)[0].decode("utf-8", "replace") or None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _escaped(roots: list[str] | None = None) -> set[int]:
+    """Detached processes GDW's app is responsible for, started after this backend (roots: only those whose
+    working directory is inside one of them)."""
+    if sys.platform != "darwin":
+        return set()
+    me = os.getpid()
+    owner = _responsible(me)
+    since = start_time(me)
+    if not owner or since is None:
+        return set()
+    table = process_table()
+    ancestors, p = set(), me
+    while p in table and p not in ancestors and p > 1:
+        ancestors.add(p)
+        p = table[p][0]
+    real_roots = [os.path.realpath(r) for r in roots or []]
+    out: set[int] = set()
+    for pid, row in table.items():
+        if pid in ancestors or pid == owner or row[0] != 1 or not _live(row[2]):
+            continue
+        if _responsible(pid) != owner:
+            continue
+        began = start_time(pid)
+        if began is None or began < since:
+            continue
+        if real_roots:
+            cwd = _cwd(pid)
+            if not cwd or not any(os.path.realpath(cwd) == r or os.path.realpath(cwd).startswith(r + os.sep)
+                                  for r in real_roots):
+                continue
+        out.add(pid)
+    return out
+
+
+def _session_dirs(app, sid: str) -> list[str]:
+    out: list[str] = []
+    try:
+        s = app.store.get(sid) or {}
+        if s.get("folder"):
+            out.append(str(s["folder"]))
+        out.append(str(app.worktrees_root(sid)))
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
 def _snapshot(roots: set[int], mark: str | None = None) -> dict[int, float | None]:
     """pid -> start time, for the roots and all their descendants (parent tree), plus every process carrying
     the session marker `mark` (daemonized orphans no longer in the tree)."""
@@ -395,6 +481,9 @@ async def kill_session(app, sid: str, reason: str = "") -> dict:
         await _step("subagents.stop_session", mgr.stop_session(sid))
     # Processes that appeared while we were stopping: add the new descendants of the old roots.
     snap = {**await asyncio.to_thread(lambda: _snapshot(set(snap), mark)), **snap}
+    dirs = _session_dirs(app, sid)
+    if dirs:  # processes that shed the marker and detached, working in this session's folders
+        snap.update({p: start_time(p) for p in await asyncio.to_thread(_escaped, dirs)})
     killed, left = await _sweep(snap, frozenset(await asyncio.to_thread(_marked_pids, mark)) if mark else frozenset())
     if mark:  # orphans that appeared or reparented meanwhile: sweep by marker until none is left
         killed, left = await _sweep_marked(mark, killed, left)
@@ -425,6 +514,10 @@ async def kill_all(app, reason: str = "kill switch") -> dict:
             await _step("subagent.stop", mgr.stop(sub.id))
     groups = await asyncio.to_thread(CHILDREN.terminate_all)
     _, marked_left = await _sweep_marked(None, [], [])  # every marked process of any session / earlier run
+    escaped = await asyncio.to_thread(_escaped)  # detached leftovers that shed the marker
+    if escaped:
+        _, esc_left = await _sweep({p: start_time(p) for p in escaped})
+        marked_left = [*marked_left, *esc_left]
     out = {"halted": True, "sessions": results, "groups": groups,
            "left": sorted({p for r in results for p in r["left"]} | set(groups.get("left", [])) | set(marked_left))}
     app.bus.publish("security.halted", {"reason": reason, "sessions": sorted(sids), "left": out["left"]})
