@@ -55,16 +55,22 @@ _HIDDEN_STYLE = re.compile(
     r"display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0(?:\.0+)?(?:px|pt|em|rem|%)?\s*(?:;|\"|'|$|!)|"
     r"opacity\s*:\s*0(?:\.0+)?\s*(?:;|\"|'|$|!)|(?:left|top|text-indent)\s*:\s*-\d{3,}|"
     r"(?:max-)?height\s*:\s*0(?:px)?\s*;[^\"']*overflow\s*:\s*hidden|clip\s*:\s*rect\(\s*0|"
-    r"(?:^|[;\s\"'])color\s*:\s*transparent", re.I)
+    r"(?:^|[;\s\"'])color\s*:\s*transparent|"
+    # too small or faint to see, clipped or scaled away (red team rt08 F7)
+    r"font-size\s*:\s*(?:0?\.\d+|1)(?:px|pt)\b|font-size\s*:\s*0?\.0\d*(?:em|rem)\b|"
+    r"opacity\s*:\s*0?\.0\d*\s*(?:;|\"|'|$|!)|clip-path\s*:\s*inset\(\s*(?:50|100)%|"
+    r"transform\s*:\s*scale\(\s*0(?:\.0+)?\s*[,)]", re.I)
+_HIDDEN_CLASS = re.compile(r"class\s*=\s*\\?[\"']?[^\"'>]*(?<![\w-])(?:sr-only|visually-hidden|screen-reader-only|hidden)(?![\w-])", re.I)
+_INERT_SCRIPT = re.compile(r"type\s*=\s*\\?[\"']?\s*text/(?!javascript|ecmascript)", re.I)
 _HIDDEN_ATTR = re.compile(r"(?:^|\s)hidden(?:\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>]*))?(?=\s|$|/)", re.I)
-_ALWAYS_HIDDEN_TAGS = {"template", "noscript"}
+_ALWAYS_HIDDEN_TAGS = {"template", "noscript", "noembed", "noframes"}
 _NAMED_COLORS = {"white": "ffffff", "black": "000000", "red": "ff0000", "yellow": "ffff00", "lime": "00ff00",
                  "blue": "0000ff", "gray": "808080", "grey": "808080", "silver": "c0c0c0", "navy": "000080"}
 _ARIA_HIDDEN = re.compile(r"(?:^|\s)aria-hidden\s*=\s*\\?[\"']?\s*true\b", re.I)
 _VOID = {"br", "hr", "img", "input", "meta", "link", "area", "base", "col", "embed", "source", "track", "wbr"}
 
 # Characters that are invisible but not category Cf (or that need a context rule).
-_ALWAYS_INVISIBLE = {0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x3164, 0xFFA0, 0x180B, 0x180C, 0x180D, 0x180F}
+_ALWAYS_INVISIBLE = {0x2800, 0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x3164, 0xFFA0, 0x180B, 0x180C, 0x180D, 0x180F}
 _BIDI = set(range(0x202A, 0x202F)) | set(range(0x2066, 0x206A)) | {0x200E, 0x200F, 0x061C}
 _TAG_LO, _TAG_HI = 0xE0000, 0xE007F
 
@@ -218,6 +224,10 @@ def _hidden_element(tag: str, attrs: str) -> bool:
     if style and (_HIDDEN_STYLE.search(style.group(1).replace("\\", "") + '"') or _same_color_style(style.group(1))):
         return True
     if tag in ("span", "div") and _ARIA_HIDDEN.search(attrs):
+        return True
+    if _HIDDEN_CLASS.search(attrs):
+        return True
+    if tag == "script" and _INERT_SCRIPT.search(attrs):  # text/plain, text/template ...: never run, never shown
         return True
     return bool(_HIDDEN_ATTR.search(attrs))
 

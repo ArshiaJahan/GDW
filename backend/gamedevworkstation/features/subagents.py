@@ -405,6 +405,7 @@ class SubagentManager:
         try:
             async with pool:
                 self._check_caps(sub)  # a queued unit meets the task, run and session caps at launch, not just at accept
+                await self._wait_for_budget_room(sub)
                 if sub.want_worktree and sub.worktree is None:
                     if not parent.folder:
                         raise worktrees.GitError("worktree=true needs a session folder that is a git repo.")
@@ -454,6 +455,26 @@ class SubagentManager:
         """Session, daily, run and task caps for the unit's captured scope; raises BudgetExceeded."""
         self.app.usage.check(sub.session_id, run_id=sub.id, run_cap=self._cap(sub), scope=sub.usage_scope)
         self._enforce_job_budget(sub)
+
+    async def _wait_for_budget_room(self, sub: Subagent) -> None:
+        """job_budget_usd counts what running units may still spend, not only what is already recorded: a unit
+        starts only while (spent + every other running unit's unspent run cap) is under the budget, else it waits
+        (still queued) for them to finish. So many units started at once can't overshoot the budget by more than
+        one unit's run cap (red team rt10, suspected race). Raises BudgetExceeded once the budget is reached."""
+        budget = float(self.app.config.delegation.get("job_budget_usd") or 0)
+        if not budget:
+            return
+        while True:
+            self._enforce_job_budget(sub)
+            since = self.app.turn_started.get(sub.session_id, 0)
+            spent = float(self.app.db.one("SELECT COALESCE(SUM(cost_usd),0) c FROM usage_records WHERE session_id=? "
+                                          "AND ts>=? AND billing != 'subscription'", [sub.session_id, since])["c"])
+            others = [o for o in self.subs.values()
+                      if o.session_id == sub.session_id and o.id != sub.id and o.status == "running"]
+            reserved = sum(max(0.0, (self._cap(o) or 0.0) - o.usage.cost_usd) for o in others)
+            if not others or spent + reserved < budget:
+                return
+            await asyncio.sleep(1.0)
 
     def _enforce_job_budget(self, sub: Subagent) -> None:
         """job_budget_usd is enforced while units run: once the job's spend (this turn, non-subscription) reaches it,

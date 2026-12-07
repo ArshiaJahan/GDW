@@ -66,6 +66,7 @@ class Launch:
     replaced_keys: dict[str, str] = field(default_factory=dict)  # provider -> placeholder env applied
     strip_providers: set[str] = field(default_factory=set)  # real keys of these never reach the agent
     tool_config_snap: dict | None = None  # risky keys of ~/.claude.json when the sandboxed agent started
+    limits: tuple[int, int, int] | None = None  # open files, processes, file size KiB (sandbox.limits)
 
     def after_run(self) -> list[str]:
         """After a sandboxed agent ran: put back what it changed in ~/.claude.json's risky keys (see
@@ -98,7 +99,7 @@ class Launch:
             return list(argv)
         from . import sandbox
 
-        return sandbox.wrap_argv(list(argv), self.profile)
+        return sandbox.wrap_argv(list(argv), self.profile, self.limits)
 
     def cli_path(self, real_cli: str) -> str:
         """For the Agent SDK's cli_path: a wrapper script that runs the CLI inside the sandbox."""
@@ -106,7 +107,7 @@ class Launch:
             return real_cli
         from . import sandbox
 
-        return str(sandbox.wrapper_script(self.profile.parent, real_cli, self.profile))
+        return str(sandbox.wrapper_script(self.profile.parent, real_cli, self.profile, self.limits))
 
     def shell_command(self, cmd: str) -> str:
         """A login shell's path_helper can put /bin before the shims again: re-prepend them inside the command."""
@@ -177,7 +178,9 @@ def prepare(app: Any, sid: str | None, cwd: Path | str, *, providers: tuple[str,
         if not ok:
             raise LaunchRefused(f"The agent sandbox is switched on but can't start here ({why}). "
                                 "Turn [sandbox] enabled off in Settings to run without it.")
+        cache = _agent_cache(cwd)
         writable = [*([] if read_only else roots[1:]), str(data_dir() / "claude_code" / (sid or "_")), str(data_dir() / "trash"),
+                    str(cache),
                     *[str(x) for x in scfg.get("extra_writable") or []]]
         here = {os.path.realpath(r) for r in roots}
         deny = [p for p in _known_projects(app) if os.path.realpath(p) not in here
@@ -210,7 +213,8 @@ def prepare(app: Any, sid: str | None, cwd: Path | str, *, providers: tuple[str,
             own_cc = dd / "claude_code" / (sid or "_")
             own_cc.mkdir(parents=True, exist_ok=True)
             # Other sessions' folders (MCP bearer tokens, worktrees, deleted files) stay unreadable.
-            hide = [(dd / "claude_code", [own_cc]), (dd / "trash", keep_trash)]
+            cache.mkdir(parents=True, exist_ok=True)
+            hide = [(dd / "claude_code", [own_cc]), (dd / "trash", keep_trash), (dd / "agent-cache", [cache])]
             if sid and len(roots) > 1:
                 Path(roots[1]).mkdir(parents=True, exist_ok=True)
                 hide.append((Path(roots[1]).parent, [roots[1]]))
@@ -225,12 +229,33 @@ def prepare(app: Any, sid: str | None, cwd: Path | str, *, providers: tuple[str,
             text = sandbox.build_profile(cwd, writable=writable, deny_read=[*deny, *deny_data], proxy_port=port,
                                          deny_read_except=hide, project_writable=not read_only,
                                          deny_write=deny_w, deny_write_literal=deny_wl, trash_root=dd / "trash",
-                                         loopback_ports=local_ports)
+                                         loopback_ports=local_ports, hide_home=bool(scfg.get("hide_home", False)),
+                                         home_keep=[str(x) for x in scfg.get("hide_home_keep") or []])
             lc.profile = sandbox.write_profile(data_dir() / "sandbox", text)
+            lc.limits = sandbox.limits(scfg)
+            lc.env_add.update(cache_env(cache))
             lc.tool_config_snap = snapshot_claude_json()
         except Exception as e:  # noqa: BLE001
             raise LaunchRefused(f"Couldn't build the agent sandbox: {e}") from e
     return lc
+
+
+# Package managers inside the sandbox cache into GDW's agent cache (one per project), not the user's own ~/.npm,
+# ~/.cache and ~/Library/Caches, which the user's tools later run code from.
+CACHE_VARS = {"XDG_CACHE_HOME": "", "npm_config_cache": "npm",
+              "PIP_CACHE_DIR": "pip", "UV_CACHE_DIR": "uv", "YARN_CACHE_FOLDER": "yarn",
+              "BUN_INSTALL_CACHE_DIR": "bun", "DENO_DIR": "deno", "GOCACHE": "go-build", "GOMODCACHE": "go-mod",
+              "HOMEBREW_CACHE": "homebrew", "POETRY_CACHE_DIR": "poetry", "PRE_COMMIT_HOME": "pre-commit"}
+
+
+def _agent_cache(cwd: Path) -> Path:
+    import hashlib
+
+    return data_dir() / "agent-cache" / hashlib.sha256(os.path.realpath(cwd).encode()).hexdigest()[:16]
+
+
+def cache_env(cache: Path) -> dict[str, str]:
+    return {k: str(cache / v) if v else str(cache) for k, v in CACHE_VARS.items()}
 
 
 CLAUDE_TOKEN_KEY = "claude_oauth"  # Keychain account claude_oauth:default

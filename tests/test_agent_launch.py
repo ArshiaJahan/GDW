@@ -208,7 +208,10 @@ def test_sandbox_profile_content_and_wrapping(tmp_path, proj, monkeypatch):
         assert f'"{data_dir() / n}"' in text.replace(os.path.realpath(str(data_dir())), str(data_dir())) or n in text
     assert '(remote ip "localhost:*")' not in text and '(remote ip "localhost:' in text
     assert f'(subpath "{os.path.realpath(proj)}")' in text.split("(deny file-read* file-write*")[0]  # writable root
-    assert lc.wrap(["codex"])[:3] == [sb.SANDBOX_EXEC, "-f", str(lc.profile)]
+    w = lc.wrap(["codex"])
+    assert w[w.index(sb.SANDBOX_EXEC):w.index(sb.SANDBOX_EXEC) + 3] == [sb.SANDBOX_EXEC, "-f", str(lc.profile)]
+    assert w[-1] == "codex" and (lc.limits is None or w[0] == "/bin/bash")  # resource limits first (macOS)
+    assert lc.env_add["npm_config_cache"].startswith(str(data_dir() / "agent-cache"))
     assert Path(lc.cli_path("/bin/echo")).read_text().count("sandbox-exec") == 1
 
 

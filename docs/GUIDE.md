@@ -1154,7 +1154,9 @@ in-project edits of non-executable files, Unity compile/tests and read-only git 
 Editor code, network commands, installs, `git push`, writes outside the project, subagents, unknown tools and
 untrusted MCP servers ask. Trusted MCP servers are matched by exact name: `gdw`, the built-in `unity` server, the `[unity] mcp_server` name and `[security] taint_trusted_servers`; a name that merely contains "unity" is not trusted, and a server can't be named `gdw` or contain `__` (so `gdw__helper` can't pass for `gdw`). Text a trusted server returns (Unity console logs, asset and scene names, scripts) is still scanned: an instruction aimed at an AI taints the turn. The scan also folds lookalike and fullwidth letters, catches fake `<system-reminder>` tags and chat turns, notes addressed to Claude or Codex, `curl ... | sh`, and "ignore the instructions" in several languages. Shell reads count like the Read tool: `cd x && cat`, `<file`, globs, `find -exec`, `git -C x show`, `open()` inside `python -c`, `../` and `$HOME` paths, and `pbpaste`. While the turn is tainted, a trusted Unity server may only run read-only actions (reading the console, finding objects, getting or listing); execute, menu, build and package tools ask. Writing code or instruction files (`.cs`, `.asmdef`, scripts, shaders, native libraries, `package.json`, `CLAUDE.md`, `AGENTS.md`, `.mcp.json`, `.env`, `.claude/`, `.github/` ...) asks, and so does running code (Unity, tests, interpreters, `./script`) after source files were written in the same turn. Files written during a tainted turn are remembered for the session: until you press **Mark reviewed** in the side panel (it lists them with **Open diff**), reading them counts as untrusted content and running code asks, in later turns too. This applies in every
 mode, including Auto, the fast path and allowlists, and it resets at your next message. Hidden text (HTML comments,
-invisible Unicode, hidden elements, terminal escapes) is removed from outside content and you see a notice.
+invisible Unicode, hidden elements, terminal escapes) is removed from outside content and you see a notice. Hidden
+elements include tiny or nearly transparent text, text clipped or scaled to nothing, `sr-only` and `hidden` classes, and
+`<script type="text/plain">` blocks.
 
 - **Turn off:** `[security] taint_gate = false`, `scrub_untrusted = false`, `taint_trust_unity_servers = false`; `taint_trusted_servers` lists MCP
   servers whose replies don't count as untrusted (default `["gdw"]`).
@@ -1198,8 +1200,8 @@ Deleting a managed asset, its folder or a `.meta` file in the shell (`rm`, `unli
 
 ### MCP tool pinning
 
-When an MCP server is first listed, GameDevWorkstation records a hash of each tool's name, description and input
-schema. If a tool later changes, or a new one appears, it is switched off until you re-approve it on the **Skills &
+When an MCP server is first listed, GameDevWorkstation records a hash of each tool's name, description, input
+schema, annotations (such as "read-only") and output schema. If a tool later changes, or a new one appears, it is switched off until you re-approve it on the **Skills &
 MCP** page, which shows the full description and the difference from the approved one. Descriptions with hidden
 characters, instructions aimed at the model, references to keys, files like `~/.ssh` or other servers' tools, or
 unusual length are flagged and never approved automatically. Changing a server's command, arguments or URL clears its
@@ -1335,15 +1337,38 @@ proxy below.
   app is responsible for every process, so detached processes GDW's app started are stopped too.
 - **Codex:** macOS can't start a sandbox inside another one, so under GDW's sandbox Codex runs with its own sandbox
   off and GDW's confines it instead. In Plan the project is read-only, just as Codex's `read-only` would make it.
+- **Reading the rest of your Mac:** by default the sandbox hides only what's listed above. Any other folder,
+  `~/Documents` or `~/Downloads` for example, is readable by agents (but not writable). Turn on
+  `[sandbox] hide_home = true` to hide the rest of your home folder as well. Then agents can read only:
+  - the project and the folders they write to;
+  - shell and git setup (`.zshrc`, `.gitconfig`, `.config/git`);
+  - toolchains (`.cargo`, `.nvm`, `.pyenv`, `.local`, `go` and the like);
+  - Unity's and Xcode's folders in `~/Library`.
+
+  Add more with `hide_home_keep`. Folder names in your home stay visible; their contents don't.
+- **Claude Code's and Codex's folders:** in `~/.claude` and `~/.codex`, agents can write only what the CLIs keep
+  there for themselves: sessions, history, logs, caches and state. Every other file there, existing or new, is
+  read-only, so nothing can be planted that the CLI would load later. Claude Code's per-project memory
+  (`~/.claude/projects/<project>/memory`) is read-only too, because later sessions load it into their prompt.
+- **Package caches:** agents' npm, pip, uv, yarn, Go, Bun, Deno, Homebrew and Poetry caches go to a separate folder
+  for each project in GDW's data folder. `~/.npm` and `~/.cache` are read-only for agents, and so are
+  `~/Library/Caches/pip` and the other package-manager caches there. So an agent can't plant a package your own
+  `npx` or `pip` would run later. The first install in a project downloads again.
+- **Other programs:** agents can't list other programs' open files and ports (`lsof`, even a copy of it) or the Mac's
+  socket table (`netstat`), so they can't find GDW's port or other apps' servers.
+- **Resource limits:** each agent process can have at most 10,240 open files and one file of at most 8 GB. It can
+  start at most 2,048 more processes than you already run (macOS counts processes per user). Change these with
+  `[sandbox] max_open_files`, `max_file_mb` and `max_new_processes`, or switch them off with `limits = false`.
+  The total disk an agent fills in the project isn't capped.
 Inside the sandbox, agents also can't attach a debugger to other programs. They can't change app preferences
 (`defaults write`), signal programs outside the sandbox, or read other sessions' folders, deleted files or the undo
 log.
 
 - **Limits:**
   - Windows isn't sandboxed yet.
-  - `~/.claude.json` stays writable (Claude Code rewrites it all the time), and so do `~/.npm` and `~/.cache`. A
-    package an agent downloads there is reused later.
-  - `ps` and other setuid programs don't run inside a macOS sandbox.
+  - `~/.claude.json` stays writable (Claude Code rewrites it all the time); see above for what GDW puts back.
+  - `ps` and other setuid programs don't run inside a macOS sandbox. `pgrep` still lists the names of running
+    programs, but not their files, ports or arguments.
   - A Unity Editor started by an agent can read its preferences but can't save changes to them.
 
 ### Egress proxy and key broker
@@ -1359,7 +1384,8 @@ connections.
 
 With `broker = true` (the default when the proxy is on), agents never see your real API keys. They get a short-lived
 placeholder that works only for their session, and the proxy adds the real key to each request. Ending the session
-revokes it.
+revokes it. If a response contains the real key, it is replaced with `[redacted]`. This covers the key in any letter
+case, percent-encoded or in base64, and a response compressed against the proxy's request is decoded first.
 
 - **Off by default.** Without the sandbox's network option, a program that ignores proxy settings can still connect
   directly.
@@ -1475,7 +1501,9 @@ Rules the backend enforces regardless of the skill:
   worktree. Launching one asks first unless `codex_cli:*` is allowlisted. They aren't launched in
   Plan only mode; one that was approved before the session switched to Plan runs `--sandbox read-only`.
 - **Budgets.** Spend limits pause every route (API subagents, Codex CLI units, ElevenLabs,
-  web search), and new units are refused once a job has spent `job_budget_usd`.
+  web search), and new units are refused once a job has spent `job_budget_usd`. What running units may still spend
+  (their run cap) counts too: a queued unit waits until starting it can't take the job past the budget by more than
+  its own cap.
 - **Web research.** `web_search` (Claude's basic server-side search on `claude.fast`, cited) and
   `web_fetch` (public pages only; local, private and other non-global addresses, including
   Tailscale/CGNAT `100.64.0.0/10`, are refused at every redirect, and each request connects to the

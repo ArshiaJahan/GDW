@@ -8,7 +8,9 @@ headers and error bodies, and is never put in the environment, logs or any respo
 """
 from __future__ import annotations
 
+import base64
 import hmac
+import re
 import secrets
 import time
 from collections.abc import Callable
@@ -164,9 +166,13 @@ class CredBroker:
             keep = [(n, self._scrub(v, key)) for n, v in resp.headers.multi_items()
                     if n.lower() not in _HOP and n.lower() not in ("content-encoding",)]
             keep.append(("connection", "close"))
+            # The upstream was asked for identity encoding; a body compressed anyway is decoded here so the scrub sees
+            # the real bytes (content-encoding is never passed on).
+            encoded = resp.headers.get("content-encoding", "identity").lower() not in ("", "identity")
+            body_iter = resp.aiter_bytes if encoded else resp.aiter_raw
             if resp.status_code >= 400:
                 data = b""
-                async for chunk in resp.aiter_raw():
+                async for chunk in body_iter():
                     data += chunk
                     if len(data) > _MAX_ERROR_BODY:
                         break
@@ -181,9 +187,10 @@ class CredBroker:
             # Hold back only the last len(key)-1 bytes so a key split across chunks is still caught; everything
             # before that goes out the moment it arrives.
             tail = b""
-            kb = key.encode()
-            async for chunk in resp.aiter_raw():
-                out, tail = self._scrub_stream(tail + chunk, kb)
+            rx = self._key_forms(key)
+            hold = 2 * len(key) + 8  # longest form (base64 or percent-encoded) minus one, with room to spare
+            async for chunk in body_iter():
+                out, tail = self._scrub_stream(tail + chunk, rx, hold)
                 if out:
                     writer.write(out)
                     await writer.drain()
@@ -195,23 +202,41 @@ class CredBroker:
             await resp.aclose()
 
     @staticmethod
-    def _scrub_stream(data: bytes, kb: bytes) -> tuple[bytes, bytes]:
-        """(bytes safe to send, raw tail to hold). The tail is the last len(key)-1 bytes after redacting full matches."""
-        if not kb:
+    def _key_forms(key: str) -> re.Pattern[bytes] | None:
+        """The key as it could show up in a response: as is, in any letter case, percent-encoded, and base64
+        (standard and URL-safe) at each of the three byte alignments it can have inside a longer encoded text."""
+        if not key:
+            return None
+        kb = key.encode()
+        forms = {kb, quote(key, safe="").encode()}
+        for o in range(3):
+            enc = base64.b64encode(b"\0" * o + kb)
+            part = enc[(o * 8 + 5) // 6: ((o + len(kb)) * 8) // 6]
+            if len(part) >= 8:
+                forms |= {part, part.replace(b"+", b"-").replace(b"/", b"_")}
+        return re.compile(b"|".join(re.escape(f) for f in sorted(forms, key=len, reverse=True)), re.I)
+
+    @staticmethod
+    def _scrub_stream(data: bytes, rx: re.Pattern[bytes] | None, hold: int) -> tuple[bytes, bytes]:
+        """(bytes safe to send, raw tail to hold). The tail is the last `hold` bytes after redacting full matches,
+        so a key form split across chunks is still caught."""
+        if rx is None:
             return data, b""
         out, i = [], 0
-        while (j := data.find(kb, i)) != -1:
-            out.append(data[i:j] + b"[redacted]")
-            i = j + len(kb)
+        for m in rx.finditer(data):
+            out.append(data[i:m.start()] + b"[redacted]")
+            i = m.end()
         rest = data[i:]
-        keep = min(len(kb) - 1, len(rest))
+        keep = min(hold, len(rest))
         out.append(rest[:len(rest) - keep])
         return b"".join(out), rest[len(rest) - keep:]
 
-    @staticmethod
-    def _scrub(text: str, key: str) -> str:
-        return text.replace(key, "[redacted]") if key else text
+    @classmethod
+    def _scrub(cls, text: str, key: str) -> str:
+        return cls._scrub_bytes(text.encode("utf-8", "surrogateescape"), key).decode("utf-8", "surrogateescape") \
+            if key else text
 
-    @staticmethod
-    def _scrub_bytes(data: bytes, key: str) -> bytes:
-        return data.replace(key.encode(), b"[redacted]") if key else data
+    @classmethod
+    def _scrub_bytes(cls, data: bytes, key: str) -> bytes:
+        rx = cls._key_forms(key)
+        return rx.sub(b"[redacted]", data) if rx is not None else data

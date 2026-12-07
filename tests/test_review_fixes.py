@@ -88,6 +88,41 @@ async def test_job_budget_and_spend_checks_for_spawns(app, tmp_path):
     assert out.is_error and "limit" in out.text.lower()
 
 
+async def test_job_budget_reserves_running_units_caps(app):
+    """Red team rt10: units started together can't overshoot job_budget_usd by more than one run cap."""
+    from gamedevworkstation.features.subagents import BudgetExceeded
+
+    s = app.store.create()
+    app.turn_started[s["id"]] = 0
+    app.config.delegation["job_budget_usd"] = 3.0
+    app.config.delegation["subagent_spend_cap_usd"] = 2.0
+    mgr = app.extensions["subagents"]
+
+    class U:
+        def __init__(self, i, status):
+            self.id, self.session_id, self.status, self.run_cap = i, s["id"], status, None
+            self.usage = type("u", (), {"cost_usd": 0.0})()
+    running, other = U("r1", "running"), U("r2", "running")
+    mgr.subs["r1"], mgr.subs["r2"] = running, other
+    new = U("n1", "queued")
+    mgr.subs["n1"] = new
+    waiter = asyncio.create_task(mgr._wait_for_budget_room(new))
+    await asyncio.sleep(0.2)
+    assert not waiter.done()  # 0 spent + 2 x 2.00 the running units may still spend >= 3.00: wait
+    running.status = "done"
+    await asyncio.wait_for(waiter, 3)  # room again once it finished
+    app.config.delegation["job_budget_usd"] = 0.0
+    await mgr._wait_for_budget_room(new)  # no budget: never waits
+    app.config.delegation["job_budget_usd"] = 3.0
+    other.status = "done"
+    from gamedevworkstation.core.types import Usage
+    app.usage.record(provider="anthropic", model="claude-opus-5-5", usage=Usage(cost_usd=3.5), session_id=s["id"])
+    with pytest.raises(BudgetExceeded):
+        await mgr._wait_for_budget_room(new)
+    for k in ("r1", "r2", "n1"):
+        mgr.subs.pop(k, None)
+
+
 async def test_concurrent_writers_get_worktrees(app, tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()

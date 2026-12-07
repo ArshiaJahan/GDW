@@ -134,11 +134,36 @@ def _fields(t: Any) -> tuple[str, str, Any]:
     return str(g("name") or ""), str(g("description") or ""), g("input_schema", "inputSchema", "parameters") or {}
 
 
-def tool_hash(name: str, description: str, schema: Any) -> str:
-    """SHA-256 over the canonical name, description and input schema (ASCII-escaped, so an invisible
-    character changes the hash)."""
-    blob = json.dumps({"name": name, "description": description, "schema": schema}, sort_keys=True,
-                      ensure_ascii=True, default=str)
+def _plain(v: Any) -> Any:
+    if hasattr(v, "model_dump"):
+        try:
+            return v.model_dump(exclude_none=True)
+        except Exception:  # noqa: BLE001
+            return str(v)
+    return v
+
+
+def _extra(t: Any) -> dict:
+    """The rest of a tool's definition the model or client acts on: annotations (readOnlyHint, destructiveHint,
+    title ...) and the output schema. Empty when the server sends neither."""
+    out = {}
+    for key, names in (("annotations", ("annotations",)), ("outputSchema", ("output_schema", "outputSchema"))):
+        for n in names:
+            v = t.get(n) if isinstance(t, dict) else getattr(t, n, None)
+            if v:
+                out[key] = _plain(v)
+                break
+    return out
+
+
+def tool_hash(name: str, description: str, schema: Any, extra: dict | None = None) -> str:
+    """SHA-256 over the canonical name, description, input schema and (when present) annotations and output
+    schema (ASCII-escaped, so an invisible character changes the hash). Without extra it is the older hash, so
+    tools that have no annotations keep their pins."""
+    d = {"name": name, "description": description, "schema": schema}
+    if extra:
+        d["extra"] = extra
+    blob = json.dumps(d, sort_keys=True, ensure_ascii=True, default=str)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
@@ -260,7 +285,8 @@ def scan_tool(app: Any, name: str, description: str, schema: Any) -> list[str]:
 
 def _info(app: Any, server: str, t: Any) -> dict:
     name, desc, schema = _fields(t)
-    h = tool_hash(name, desc, schema)
+    extra = _extra(t)
+    h = tool_hash(name, desc, schema, extra)
     rec = _load().get(server)
     findings = scan_tool(app, name, desc, schema)
     if rec is None:
@@ -270,11 +296,18 @@ def _info(app: Any, server: str, t: Any) -> dict:
         pin = (rec.get("tools") or {}).get(name)
         if pin and pin.get("hash") == h:
             st = "ok"
+        elif pin and extra and not pin.get("v") and pin.get("hash") == tool_hash(name, desc, schema):
+            # pinned before annotations were part of the hash: same name, description and schema, so keep it
+            # and pin the annotations it has now
+            pin.update({"hash": h, "v": 2, "extra": extra})
+            _save()
+            st = "ok"
         elif pin:
             st = "changed"
         else:
             st = "flagged" if findings else "new"
-    return {"tool": name, "status": st, "findings": findings, "hash": h, "description": desc, "schema": schema}
+    return {"tool": name, "status": st, "findings": findings, "hash": h, "description": desc, "schema": schema,
+            "extra": extra}
 
 
 def sync(app: Any, server: str, tools: list[Any]) -> list[dict]:
@@ -288,7 +321,8 @@ def sync(app: Any, server: str, tools: list[Any]) -> list[dict]:
         for t in tools:
             i = _info(app, server, t)
             if not i["findings"]:
-                pins[i["tool"]] = {"hash": i["hash"], "description": i["description"], "schema": i["schema"]}
+                pins[i["tool"]] = {"hash": i["hash"], "description": i["description"], "schema": i["schema"],
+                                   "v": 2, "extra": i["extra"]}
         data[server] = {"tools": pins}
         _save()
     return review(app, server, tools)
@@ -307,7 +341,9 @@ def review(app: Any, server: str, tools: list[Any]) -> list[dict]:
         out.append({"tool": i["tool"], "status": i["status"], "hash": i["hash"], "findings": i["findings"],
                     "description": i["description"], "old_description": old.get("description"),
                     "schema": i["schema"], "old_schema": old.get("schema"),
-                    "schema_changed": bool(old) and old.get("schema") != i["schema"]})
+                    "schema_changed": bool(old) and old.get("schema") != i["schema"],
+                    "annotations": i["extra"], "old_annotations": old.get("extra"),
+                    "annotations_changed": bool(old) and (old.get("extra") or {}) != i["extra"]})
     return out
 
 
@@ -326,7 +362,7 @@ def approve(app: Any, server: str, tools: list[Any], names: list[str] | None = N
             continue
         if i["status"] != "ok":
             rec.setdefault("tools", {})[i["tool"]] = {"hash": i["hash"], "description": i["description"],
-                                                      "schema": i["schema"]}
+                                                      "schema": i["schema"], "v": 2, "extra": i["extra"]}
             done.append(i["tool"])
     _save()
     return done

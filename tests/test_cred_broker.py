@@ -204,11 +204,31 @@ async def test_key_split_across_chunks_is_redacted_and_head_of_stream_not_delaye
 
 
 def test_scrub_stream_holds_only_a_partial_key_tail():
-    kb = b"SECRETKEY"
-    out, tail = CredBroker._scrub_stream(b"hello world", kb)
-    assert out + tail == b"hello world" and len(tail) == len(kb) - 1
-    out, tail = CredBroker._scrub_stream(b"aSECRETKEYb", kb)
+    rx = CredBroker._key_forms("SECRETKEY")
+    out, tail = CredBroker._scrub_stream(b"hello world", rx, 8)
+    assert out + tail == b"hello world" and len(tail) == 8
+    out, tail = CredBroker._scrub_stream(b"aSECRETKEYb", rx, 8)
     assert out.startswith(b"a[redacted]") and (out + tail) == b"a[redacted]b"
+
+
+def test_scrub_catches_case_percent_and_base64_forms():
+    import base64
+    from urllib.parse import quote
+    key = "sk-ant-api03-CANARY/key+with=odd_chars0000000000"
+    for blob in (key.upper(), key.lower(), quote(key, safe=""),
+                 *[base64.b64encode(pre.encode() + key.encode() + b"tail").decode() for pre in ("", "x", "xy")],
+                 *[base64.urlsafe_b64encode(pre.encode() + key.encode()).decode() for pre in ("", "x", "xy")]):
+        out = CredBroker._scrub("before " + blob + " after", key)
+        assert "[redacted]" in out, blob
+    assert CredBroker._scrub("nothing here", key) == "nothing here"
+    # a base64 form split across stream chunks is still caught
+    enc = base64.b64encode(b"x" + key.encode()).decode().encode()
+    rx, sent, tail = CredBroker._key_forms(key), b"", b""
+    for i in range(0, len(enc), 5):
+        out, tail = CredBroker._scrub_stream(tail + enc[i:i + 5], rx, 2 * len(key) + 8)
+        sent += out
+    sent += tail
+    assert b"[redacted]" in sent
 
 
 async def test_placeholder_checked_before_body_is_read_and_stalled_body_times_out(monkeypatch):
@@ -257,5 +277,26 @@ async def test_end_session_cancels_inflight_broker_stream():
             break
         got += more
     w.close()
+    await proxy.stop()
+    up.close()
+
+
+async def test_body_gzipped_despite_identity_is_decoded_and_scrubbed():
+    import gzip
+
+    async def handle(r, w):
+        await r.readuntil(b"\r\n\r\n")
+        body = gzip.compress(b'{"echo":"' + REAL.encode() + b'"}')
+        w.write(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
+                % len(body) + body)
+        await w.drain()
+        w.close()
+    up = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = up.sockets[0].getsockname()[1]
+    broker = CredBroker(key_lookup=lambda p, prof: REAL, upstreams={"anthropic": f"http://127.0.0.1:{port}"})
+    proxy = EgressProxy(None, broker=broker)
+    await proxy.start()
+    out = await call(proxy.port, "/broker/anthropic/s1/x", broker.mint("s1", "anthropic", 60))
+    assert b'{"echo":"[redacted]"}' in out and b"content-encoding" not in out.lower()
     await proxy.stop()
     up.close()

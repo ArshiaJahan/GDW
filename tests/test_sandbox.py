@@ -136,3 +136,99 @@ def test_shell_history_is_unreadable(tmp_path):
     prof = sb.write_profile(tmp_path / "sb", sb.build_profile(proj, home=home, tmpdir=None, abs_write_dirs=[]))
     r = subprocess.run(sb.wrap_argv(["/bin/cat", str(home / ".zsh_history")], prof), capture_output=True, text=True)
     assert r.returncode != 0 and "secret" not in r.stdout
+
+
+# ------------------------------------------------------------------------------------------------- red team batch 3
+
+
+@pytest.fixture
+def home_env(tmp_path):
+    home = tmp_path / "home"
+    proj = home / "proj"
+    for d in (proj, home / ".claude" / "projects", home / ".codex" / "sessions", home / "Library" / "Caches" / "pip",
+              home / "Library" / "Caches" / "SomeApp", home / ".npm", home / ".cache", home / "Documents",
+              home / ".config" / "git", home / "shared"):
+        d.mkdir(parents=True, exist_ok=True)
+    (home / "Documents" / "private.txt").write_text("private")
+    (home / ".config" / "git" / "config").write_text("[user]\n")
+    (home / ".gitconfig").write_text("[core]\n")
+    (home / "shared" / "a.txt").write_text("shared")
+
+    def run(cmd, **kw):
+        text = sb.build_profile(proj, home=home, tmpdir=tmp_path / "unused", abs_write_dirs=["/dev"], **kw)
+        path = sb.write_profile(tmp_path / "sbx", text)
+        return subprocess.run(sb.wrap_argv(["/bin/sh", "-c", cmd], path), capture_output=True, text=True,
+                              timeout=60, stdin=subprocess.DEVNULL, cwd=proj, env={**os.environ, "HOME": str(home)})
+    return home, proj, run
+
+
+@real
+@pytest.mark.parametrize("rel,ok", [(".claude/projects/t.jsonl", True), (".claude/history.jsonl", True),
+                                    (".claude/history.jsonl.lock", True), (".codex/sessions/s.jsonl", True),
+                                    (".codex/logs_2.sqlite-wal", True), (".claude/tools/run.sh", False),
+                                    (".claude/new-feature.json", False), (".codex/hooks.json", False),
+                                    (".codex/bin/x", False), (".npm/_npx/x", False), (".cache/uv/x", False),
+                                    ("Library/Caches/pip/x", False), ("Library/Caches/SomeApp/x", True),
+                                    (".claude/projects/p/memory/MEMORY.md", False)])
+def test_tool_folders_are_an_allowlist(home_env, rel, ok):
+    home, _proj, run = home_env
+    run(f"mkdir -p \"$(dirname '{home / rel}')\" 2>/dev/null; echo x > '{home / rel}'")
+    assert (home / rel).exists() == ok
+
+
+@real
+def test_lsof_and_socket_tables_are_hidden(home_env, tmp_path):
+    _h, _p, run = home_env
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen()
+    port = srv.getsockname()[1]
+    try:
+        import shutil
+        copy = tmp_path / "home" / "proj" / "mylsof"
+        shutil.copy("/usr/sbin/lsof", copy)
+        r = run(f"/usr/sbin/lsof -nP -iTCP:{port}; ./mylsof -nP -iTCP:{port}; netstat -an -p tcp; echo done")
+        assert str(port) not in r.stdout and "done" in r.stdout
+        r = run("python3 -c 'import socket; s=socket.socket(); s.bind((\"127.0.0.1\", 0)); s.listen(); print(\"ok\")'")
+        assert "ok" in r.stdout  # own sockets still work
+    finally:
+        srv.close()
+
+
+@real
+def test_hide_home_keeps_only_project_and_setup_readable(home_env):
+    home, proj, run = home_env
+    (proj / "f.txt").write_text("mine")
+    r = run(f"cat '{home}/Documents/private.txt'; ls '{home}/Documents'; cat '{proj}/f.txt'; cat '{home}/.gitconfig';"
+            f" cat '{home}/.config/git/config'; ls '{home}' >/dev/null && echo home-listed; cat '{home}/shared/a.txt'",
+            hide_home=True, home_keep=[str(home / "shared")])
+    assert "private" not in r.stdout and "mine" in r.stdout and "[core]" in r.stdout and "[user]" in r.stdout
+    assert "home-listed" in r.stdout and "shared" in r.stdout
+    r = run(f"cat '{home}/Documents/private.txt'")
+    assert "private" in r.stdout  # off by default
+
+
+@real
+def test_resource_limits_apply_inside(home_env, tmp_path):
+    import resource
+    NPROC = resource.getrlimit(resource.RLIMIT_NPROC)[0]
+    _h, proj, _run = home_env
+    text = sb.build_profile(proj, home=_h, tmpdir=tmp_path / "unused", abs_write_dirs=["/dev"])
+    path = sb.write_profile(tmp_path / "sbx2", text)
+    r = subprocess.run(sb.wrap_argv(["/bin/sh", "-c", "ulimit -n; ulimit -n 100000 2>/dev/null || echo capped; "
+                                     "dd if=/dev/zero of=big bs=1024 count=4096 2>/dev/null; wc -c < big"], path,
+                                    (512, NPROC, 1024)), capture_output=True, text=True, timeout=30, cwd=proj)
+    lines = r.stdout.split()
+    assert lines[0] == "512" and "capped" in lines and int(lines[-1]) <= 1024 * 1024
+    w = sb.wrapper_script(tmp_path / "w", "/bin/sh", path, (512, NPROC, 1024))
+    r = subprocess.run([str(w), "-c", "ulimit -n"], capture_output=True, text=True, timeout=30)
+    assert r.stdout.strip() == "512"
+
+
+def test_limits_never_raise_and_can_be_off(monkeypatch):
+    if not DARWIN:
+        assert sb.limits({}) is None
+        return
+    n, p, f = sb.limits({"max_open_files": 100, "max_file_mb": 1, "max_new_processes": 10})
+    assert n == 100 and f == 1024 and p > 10
+    assert sb.limits({"limits": False}) is None

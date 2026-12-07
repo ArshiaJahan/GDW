@@ -246,6 +246,12 @@ network_proxy = false               # with the sandbox: no direct network at all
 extra_writable = []                 # more folders agents may write to
 extra_deny_read = []                # more folders agents may not read
 local_ports = []                    # with network_proxy: local ports agents may connect to directly (e.g. [5173] for a dev server); GDW's own port is always allowed, other local ports go through the proxy and ask
+hide_home = false                   # also make the rest of your home folder unreadable (Documents, Downloads, other repos ...); only the project, shell and git setup, toolchains and the folders agents write stay readable. Off by default: reads elsewhere are allowed, only the folders listed above are hidden
+hide_home_keep = []                 # with hide_home: more home folders agents may read (e.g. ["~/shared-assets"])
+limits = true                       # cap what one agent process can use: open files, new processes, size of one file
+max_open_files = 10240
+max_new_processes = 2048            # on top of the processes you already run (macOS counts processes per user)
+max_file_mb = 8192                  # largest single file an agent can write; it doesn't cap total disk use
 
 [egress_proxy]
 enabled = false                     # agent traffic goes through a local proxy: model APIs and ComfyUI pass, every other host asks once per session; private and cloud-metadata addresses are always refused
