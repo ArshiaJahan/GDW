@@ -42,6 +42,11 @@ class StatusChecker:
         """Check every provider and profile (or just `only`'s profiles) and publish the snapshot."""
         async with self._lock:
             checks = [c for c in self._checkers() if only is None or c[0] == only]
+            # Keychain reads off the event loop first: a pending "allow access" prompt (a newly signed build) must
+            # not freeze the backend, which on a first launch hasn't even opened its port yet.
+            from ..config import warm_keys
+
+            await warm_keys([(prov, prof) for prov, prof, _c in checks])
 
             async def one(prov: str, prof: str, c: object) -> AuthStatus:
                 try:

@@ -117,6 +117,22 @@ def _mcp_only_app(main_app):
     return Starlette(routes=[Route(PATH, handle, methods=["GET", "POST", "DELETE"])])
 
 
+def _use_bundled_certificates() -> None:
+    """The packaged app's Python finds no system CA certificates, so every https call through urllib (the update
+    check, ComfyUI over https) failed with CERTIFICATE_VERIFY_FAILED. Point OpenSSL at certifi's bundle (shipped in
+    the app; httpx already uses it) unless the user set one."""
+    if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
+        return
+    try:
+        import certifi
+
+        path = certifi.where()
+    except Exception:  # noqa: BLE001
+        return
+    if os.path.isfile(path):
+        os.environ["SSL_CERT_FILE"] = path
+
+
 def _read_stdin_token() -> str | None:
     """The token the app writes on stdin (one line). Then stdin becomes /dev/null, so nothing started later
     can read from the pipe or block on it."""
@@ -162,6 +178,7 @@ def main() -> None:
     ap.add_argument("--parent-pid", type=int)
     ap.add_argument("--token-stdin", action="store_true", help="read the session token as one line from stdin")
     args = ap.parse_args()
+    _use_bundled_certificates()
     stdin_token = _read_stdin_token() if args.token_stdin else None
     # Read once and drop it, so commands, terminals and MCP servers started later don't inherit it.
     env_token = os.environ.pop("GDW_TOKEN", None)

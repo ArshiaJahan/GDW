@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 import tomllib
 from functools import lru_cache
@@ -614,21 +615,62 @@ def delete_key(provider: str, profile: str) -> None:
     _keychain_owned(f"{provider}:{profile}")  # a deleted key must not come back from the old service
     try:
         keyring.delete_password(KEYRING_SERVICE, f"{provider}:{profile}")
+        forget_cached_key(f"{provider}:{profile}")
     except Exception:
         pass
 
 
+# Keychain reads are remembered for a few minutes. A read can block for as long as macOS shows an "allow access" prompt
+# (a newly signed build), so the first ones run on a worker thread (warm_keys) and the event loop only hits this cache.
+KEYCHAIN_CACHE_S = 300.0
+_KEYCHAIN_CACHE: dict[str, tuple[float, str | None]] = {}
+_KEYCHAIN_LOCK = threading.Lock()
+
+
 def _keychain_get(kr: Any, account: str) -> str | None:
     """Service GameDevWorkstation, else a one-time copy from the old app's service (legacy.py)."""
-    if v := kr.get_password(KEYRING_SERVICE, account):
-        return v
-    from .legacy import KEYCHAIN_RECORD, keychain_fallback
+    now = time.monotonic()
+    with _KEYCHAIN_LOCK:
+        hit = _KEYCHAIN_CACHE.get(account)
+    if hit is not None and now - hit[0] < KEYCHAIN_CACHE_S:
+        return hit[1]
+    v = kr.get_password(KEYRING_SERVICE, account)
+    if not v:
+        from .legacy import KEYCHAIN_RECORD, keychain_fallback
 
-    return keychain_fallback(kr, KEYRING_SERVICE, account, data_dir() / KEYCHAIN_RECORD)
+        v = keychain_fallback(kr, KEYRING_SERVICE, account, data_dir() / KEYCHAIN_RECORD)
+    with _KEYCHAIN_LOCK:
+        _KEYCHAIN_CACHE[account] = (time.monotonic(), v or None)
+    return v or None
+
+
+def forget_cached_key(account: str | None = None) -> None:
+    """Drop the remembered Keychain value of one account (all when None)."""
+    with _KEYCHAIN_LOCK:
+        if account is None:
+            _KEYCHAIN_CACHE.clear()
+        else:
+            _KEYCHAIN_CACHE.pop(account, None)
+
+
+async def warm_keys(pairs: list[tuple[str, str]]) -> None:
+    """Read these (provider, profile) keys on a worker thread, so a Keychain prompt never blocks the event loop.
+    Afterwards get_key answers them from the cache."""
+    import asyncio
+
+    def _read() -> None:
+        for prov, prof in pairs:
+            try:
+                get_key(prov, prof)
+            except Exception:  # noqa: BLE001
+                pass
+
+    await asyncio.to_thread(_read)
 
 
 def _keychain_owned(account: str) -> None:
     """Saved or deleted here: the old app's entry is never consulted for it again."""
+    forget_cached_key(account)
     from .legacy import KEYCHAIN_RECORD, keychain_mark
 
     try:
@@ -671,6 +713,7 @@ def delete_secret(account: str) -> None:
     _keychain_owned(account)
     try:
         keyring.delete_password(KEYRING_SERVICE, account)
+        forget_cached_key(account)
     except Exception:  # already gone
         pass
 

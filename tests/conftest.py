@@ -67,3 +67,13 @@ def cfg():
     from gamedevworkstation.config import get_config
 
     return get_config()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_keychain_cache():
+    """config remembers Keychain reads for a few minutes; each test starts with none remembered."""
+    from gamedevworkstation import config as _cfg
+
+    _cfg.forget_cached_key()
+    yield
+    _cfg.forget_cached_key()

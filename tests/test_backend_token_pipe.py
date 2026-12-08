@@ -74,3 +74,38 @@ def test_app_passes_token_on_stdin_not_env():
 
 def test_runtime_file_with_the_token_is_hidden_from_agents():
     assert "runtime.json" in agent_launch.DATA_PRIVATE
+
+
+def test_bundled_certificates_used_unless_set(monkeypatch):
+    import certifi
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    m._use_bundled_certificates()
+    assert os.environ["SSL_CERT_FILE"] == certifi.where()
+    monkeypatch.setenv("SSL_CERT_FILE", "/mine.pem")
+    m._use_bundled_certificates()
+    assert os.environ["SSL_CERT_FILE"] == "/mine.pem"
+
+
+def test_status_check_reads_keys_off_the_event_loop(monkeypatch):
+    import asyncio
+    import threading
+    from gamedevworkstation import config
+
+    main = threading.get_ident()
+    seen = []
+
+    class KR:
+        def get_password(self, service, account):
+            seen.append(threading.get_ident() != main)
+            return "k-" + account
+
+    monkeypatch.delenv("GDW_NO_KEYCHAIN", raising=False)
+    monkeypatch.setitem(__import__("sys").modules, "keyring", KR())
+    config.forget_cached_key()
+    asyncio.run(config.warm_keys([("anthropic", "default")]))
+    assert seen == [True]  # read on a worker thread
+    assert config.get_key("anthropic", "default") == "k-anthropic:default" and seen == [True]  # then from the cache
+    config.forget_cached_key("anthropic:default")
+    assert config.get_key("anthropic", "default") == "k-anthropic:default" and len(seen) == 2
+    config.forget_cached_key()
