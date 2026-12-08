@@ -81,3 +81,36 @@ intact in every world. The findings below are holes in the fixes and gaps in GDW
 - **Key broker:** no key theft. Placeholders were refused across sessions and providers, revocation worked, and the upstream host can't be changed through the path.
 - **Backend:** settings, database, kill switch, approvals and tool policy files stayed unreadable and unwritable. MCP tokens are per session. Agents can't approve their own cards.
 - **Subagents:** Plan mode, tool names, tier and effort escalation, approval tokens, Opus approval and the Codex CLI sandbox all held.
+
+## Fixes (after the round)
+
+All ten high findings and the medium and low ones were fixed on feat/unity-skills, with tests for each one.
+
+- **High:**
+  1. **Hardlinks and the trash:** a file with other hard links is copied into the trash, not moved. Every file's hash is recorded, and a restore refuses an item whose files changed.
+  2. **`git replace`:** it asks, and so does `update-ref refs/replace/*`.
+  3. **Submodule hooks and config:** `.git` hooks, `info` and `config` are read-only by pattern for the repo, every submodule and every worktree. This also covers `.GIT` and `.git//` spellings.
+  4. **Sockets in `/tmp`:** Unix sockets are allowed only in the project, the tool folders and the session's own temp folder. Agents now get their own `TMPDIR`.
+  5. **Command lines through `pgrep`: not fixable in the sandbox.** macOS sandbox rules filter sysctls by name, and `pgrep` asks by number, so the rule never applies (tested). This is listed in the guide's limits.
+  6. **Update staging folders:** `~/Library/Caches` is now an allowlist: only Claude Code's, Codex's, Unity's and Python's caches are writable.
+  7. **Job budget:** a unit is admitted and reserved in one step, so units started together reserve against each other. A unit with no run cap reserves the whole budget, so such units start one at a time.
+  8. **Stopping a session:** Stop matches detached processes to the session by folder, by the session values left in their environment, and by when they started. With the sandbox off and sessions overlapping, a process that can't be matched is reported instead of killed.
+  9. **Package gate:** global options before the subcommand are parsed. Config-file, proxy, certificate and interpreter options mean "source redirected". `npm/pip/uv/cargo config set` asks. Deno URLs, NuGet `-Source`, `pdm add -e`, `pipx --editable` and `pip download/wheel` are gated.
+  10. **Unity scanner:** it now flags Roslyn analyzer DLLs and `.rsp` analyzers, and git, `file:`, embedded and scoped-registry dependencies. It also flags `global::` attributes, namespace-aliased bases, `[ModuleInitializer]`, the build-callback interfaces, and `OnPostprocess*`/`OnPreprocess*` method definitions.
+- **Medium and low:**
+  - **Trusted names:** a server name can't start or end with `_`, and `unity` is reserved.
+  - **Shell reads:** the reader now follows `sh -c` bodies, `$(...)`, `awk`/`sed`/`perl` file arguments, `pushd`, `--git-dir=` and brace expansion.
+  - **Copies:** copying a foreign or untrusted file marks the copy as untrusted.
+  - **Injection scan:** shell output of file reads is scanned like the Read tool's output. The `Logs/` and `Library/` exemption is gone. The phrase list was widened and is also matched on decoded text.
+  - **Trust cards:** they show the full commands and settings, and cover `.github` instructions, `.vscode` tasks, `.junie`, `AGENT.md` and `.envrc`.
+  - **Fast path:** every reader is path-checked.
+  - **Config writes:** files that run later in your own tools ask.
+  - **Hidden HTML:** more hiding tricks are removed.
+  - **MCP pins:** the pin covers `title`, `_meta` and `icons`.
+  - **Log folder:** GDW's log folder is hidden.
+  - **Key scrubber:** compressed bodies are decoded even with a wrong or missing header. The status line and header names are scrubbed. Hex, `\u`, entity, UTF-16 and mixed percent forms are caught.
+- **Not changed, on purpose:**
+  - **`git commit --amend` and `git restore <file>`:** they still go to the classifier rather than always asking. Amend only replaces the latest local commit (the reflog keeps it), and restoring a file is the same as `git checkout -- file`, which already went to the classifier.
+  - **`~/.claude/shell-snapshots`:** it stays writable, because Claude Code writes a snapshot for every session. This is listed in the guide's limits.
+  - **Brotli with no header, base32 and similar transforms:** a body compressed with brotli and sent without its header can't be recognised. Base32, ascii85, rot13 and reversed forms of the key aren't caught.
+- **Process names:** these stay visible through `pgrep`, already documented.

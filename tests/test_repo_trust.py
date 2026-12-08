@@ -185,9 +185,12 @@ def test_nested_instruction_files_are_scanned_and_gated(tmp_path):
     review(app, p)
     put(p, "Assets/Scripts/Gemini.md", "x")
     put(p, "Packages/AGENTS.md", "evil")
-    put(p, "Library/PackageCache/x/CLAUDE.md", "skipped")
-    put(p, "node_modules/x/AGENTS.md", "skipped")
-    assert rt.untrusted(app, p) == ["Assets/Scripts/Gemini.md", "Packages/AGENTS.md"]
+    put(p, "Library/PackageCache/x/CLAUDE.md", "third-party package: scanned (r2-08 F9)")
+    put(p, "node_modules/x/AGENTS.md", "two levels deep: scanned")
+    put(p, "node_modules/x/lib/deep/AGENTS.md", "too deep: skipped")
+    put(p, "Library/Other/AGENTS.md", "Unity's own folders: skipped")
+    assert rt.untrusted(app, p) == ["Assets/Scripts/Gemini.md", "Library/PackageCache/x/CLAUDE.md", "Packages/AGENTS.md",
+                                    "node_modules/x/AGENTS.md"]
     assert not rt.is_trusted(p, "Packages/AGENTS.md", app)
     review(app, p)
     assert rt.untrusted(app, p) == [] and rt.is_trusted(p, "Packages/AGENTS.md", app)

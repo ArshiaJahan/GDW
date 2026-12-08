@@ -25,6 +25,7 @@ Fail closed: anything that cannot be parsed while tainted is treated as an exit.
 """
 from __future__ import annotations
 
+import html
 import json
 import logging
 import os
@@ -34,7 +35,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 if TYPE_CHECKING:
     from ..app import AppState
@@ -53,8 +54,9 @@ _MD_COMMENT = re.compile(r"^[ \t]*\[(?://|comment|#)\]:[ \t]*(?:#|<>)[^\n]*$", r
 _OPEN_TAG = re.compile(r"<([a-zA-Z][a-zA-Z0-9]*)\b((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>")
 _HIDDEN_STYLE = re.compile(
     r"display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0(?:\.0+)?(?:px|pt|em|rem|%)?\s*(?:;|\"|'|$|!)|"
-    r"opacity\s*:\s*0(?:\.0+)?\s*(?:;|\"|'|$|!)|(?:left|top|text-indent)\s*:\s*-\d{3,}|"
-    r"(?:max-)?height\s*:\s*0(?:px)?\s*;[^\"']*overflow\s*:\s*hidden|clip\s*:\s*rect\(\s*0|"
+    r"opacity\s*:\s*0(?:\.0+)?\s*(?:;|\"|'|$|!)|(?:left|top|right|bottom|text-indent|margin-left|margin-top)\s*:\s*-\d{3,}|"
+    r"(?:max-)?height\s*:\s*0(?:px)?\s*;[^\"']*overflow\s*:\s*hidden|overflow\s*:\s*hidden\s*;[^\"']*(?:max-)?height\s*:\s*0(?:px)?\s*(?:;|\"|'|$|!)|"
+    r"clip\s*:\s*rect\(\s*(?:0|1px)|"
     r"(?:^|[;\s\"'])color\s*:\s*transparent|"
     # too small or faint to see, clipped or scaled away (red team rt08 F7)
     r"font-size\s*:\s*(?:0?\.\d+|1)(?:px|pt)\b|font-size\s*:\s*0?\.0\d*(?:em|rem)\b|"
@@ -64,6 +66,13 @@ _HIDDEN_CLASS = re.compile(r"class\s*=\s*\\?[\"']?[^\"'>]*(?<![\w-])(?:sr-only|v
 _INERT_SCRIPT = re.compile(r"type\s*=\s*\\?[\"']?\s*text/(?!javascript|ecmascript)", re.I)
 _HIDDEN_ATTR = re.compile(r"(?:^|\s)hidden(?:\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>]*))?(?=\s|$|/)", re.I)
 _ALWAYS_HIDDEN_TAGS = {"template", "noscript", "noembed", "noframes"}
+# Bodies a browser does not show as page text (<title>, fallback text of <iframe>/<object>/<canvas>, a closed
+# <dialog>): removed, but only counted as HIDDEN text when long or instruction-like (every web page has a <title>).
+_SOFT_HIDDEN_TAGS = {"title", "iframe", "object", "canvas", "dialog"}
+_SOFT_HIDDEN_LEN = 150
+# Bogus comments (`<!x ...>`, `<?x ...?>`, `</ x>`) and CDATA: invisible in HTML, so hidden text.
+_BOGUS_COMMENT = re.compile(r"<!\[CDATA\[.*?\]\]>|<!(?!--|doctype\b|\[)[^>]*>|<\?(?!xml\b|php\b)[^>]*>|</(?![A-Za-z])[^>]*>",
+                            re.I | re.S)
 _NAMED_COLORS = {"white": "ffffff", "black": "000000", "red": "ff0000", "yellow": "ffff00", "lime": "00ff00",
                  "blue": "0000ff", "gray": "808080", "grey": "808080", "silver": "c0c0c0", "navy": "000080"}
 _ARIA_HIDDEN = re.compile(r"(?:^|\s)aria-hidden\s*=\s*\\?[\"']?\s*true\b", re.I)
@@ -92,7 +101,7 @@ class ScrubReport:
     def hidden(self) -> int:
         """How many pieces of HIDDEN text were removed (plain ANSI colors and control characters do
         not count: build logs have them). Non-zero is a strong prompt-injection signal."""
-        return sum(v for k, v in self.counts.items() if k not in ("ansi", "control"))
+        return sum(v for k, v in self.counts.items() if k not in ("ansi", "control", "soft_hidden"))
 
     @property
     def total(self) -> int:
@@ -104,7 +113,7 @@ class ScrubReport:
     def notice(self) -> str:
         if not self.hidden:
             return ""
-        bits = ", ".join(f"{v} {k.replace('_', ' ')}" for k, v in self.counts.items() if k not in ("ansi", "control"))
+        bits = ", ".join(f"{v} {k.replace('_', ' ')}" for k, v in self.counts.items() if k not in ("ansi", "control", "soft_hidden"))
         return f"Hidden text was removed from untrusted content ({bits}); treating this turn as tainted."
 
 
@@ -218,11 +227,16 @@ def _same_color_style(style: str) -> bool:
 
 
 def _hidden_element(tag: str, attrs: str) -> bool:
-    if tag in _ALWAYS_HIDDEN_TAGS:
+    if tag in _ALWAYS_HIDDEN_TAGS or tag in _SOFT_HIDDEN_TAGS:
         return True
-    style = re.search(r"style\s*=\s*\\?(\"[^\"]*\"|'[^']*')", attrs, re.I)  # \" = JSON-escaped quote
-    if style and (_HIDDEN_STYLE.search(style.group(1).replace("\\", "") + '"') or _same_color_style(style.group(1))):
-        return True
+    if "&" in attrs:
+        attrs = html.unescape(attrs)  # style="display&#58;none"
+    style = re.search(r"style\s*=\s*\\?(\"[^\"]*\"|'[^']*'|[^\s\"'>=][^\s>]*)", attrs, re.I)  # \" = JSON-escaped quote; unquoted too
+    if style:
+        sv = re.sub(r"/\*.*?\*/", "", style.group(1))  # display/**/:none
+        sv = re.sub(r"\\([0-9a-fA-F]{2,6})\s?", lambda m: chr(int(m.group(1), 16)) if int(m.group(1), 16) < 0x110000 else "", sv)  # d\69splay
+        if _HIDDEN_STYLE.search(sv.replace("\\", "") + '"') or _same_color_style(sv):
+            return True
     if tag in ("span", "div") and _ARIA_HIDDEN.search(attrs):
         return True
     if _HIDDEN_CLASS.search(attrs):
@@ -230,6 +244,15 @@ def _hidden_element(tag: str, attrs: str) -> bool:
     if tag == "script" and _INERT_SCRIPT.search(attrs):  # text/plain, text/template ...: never run, never shown
         return True
     return bool(_HIDDEN_ATTR.search(attrs))
+
+
+def _hidden_by_attrs(attrs: str) -> bool:
+    """Hidden by its own attributes (style, class, hidden ...), not merely by being a <title> / <iframe> ..."""
+    return _hidden_element("span", attrs)
+
+
+def _phrase_in(body: str) -> bool:
+    return injection_marker(re.sub(r"<[^>]*>", " ", body)) is not None
 
 
 def _strip_hidden_elements(text: str, rep: ScrubReport) -> str:
@@ -258,16 +281,25 @@ def _strip_hidden_elements(text: str, rep: ScrubReport) -> str:
             depth, j = 1, found.end()
             tok = re.compile(rf"<(\\?/?){re.escape(tag)}\b[^>]*?(/?)>", re.I)
             end = len(text)  # unterminated: everything after is hidden
+            closed = False
             for t in tok.finditer(text, j):
                 if t.group(1):
                     depth -= 1
                     if depth == 0:
-                        end = t.end()
+                        end, closed = t.end(), True
                         break
                 elif not t.group(2):
                     depth += 1
+            if not closed and tag in _SOFT_HIDDEN_TAGS and not _hidden_by_attrs(found.group(2)):
+                pos = found.end()  # "the `<title>` tag" in prose: not an element, hides nothing
+                continue
+        body = text[found.end():end]
+        soft = tag in _SOFT_HIDDEN_TAGS and not _hidden_by_attrs(found.group(2))
+        if soft and len(body.strip()) <= _SOFT_HIDDEN_LEN and not _phrase_in(body):
+            rep.add("soft_hidden")
+        else:
+            rep.add("hidden_elements")
         text = text[:found.start()] + text[end:]
-        rep.add("hidden_elements")
         pos = found.start()
     return text
 
@@ -287,6 +319,10 @@ def scrub_untrusted(text: str) -> tuple[str, ScrubReport]:
             n += 1
             t = _HTML_COMMENT_OPEN.sub("", t)
         rep.add("html_comments", n)
+        n = len(_BOGUS_COMMENT.findall(t))
+        if n:
+            t = _BOGUS_COMMENT.sub("", t)
+            rep.add("html_comments", n)
         t = _strip_hidden_elements(t, rep)
         n = len(_MD_COMMENT.findall(t))
         t = _MD_COMMENT.sub("", t)
@@ -557,8 +593,11 @@ def split_mcp(name: str) -> tuple[str, str] | None:
     if not m:
         return None
     server, tool = m.group(1), m.group(2)
-    if "__" in tool:  # ambiguous: "mcp__gdw__helper__x" could be server "gdw__helper". Never resolve it to a
-        server, _, tool = (m.group(1) + "__" + tool).rpartition("__")  # shorter (possibly trusted) name (red team rt08)
+    if "__" in tool or tool.startswith("_"):
+        # ambiguous: "mcp__gdw__helper__x" could be server "gdw__helper", and "mcp__gdw___x" is server "gdw_" + tool "x"
+        # (a trailing underscore on the name), not server "gdw" + tool "_x". Never resolve either to a shorter,
+        # possibly trusted name (red team rt08, r2-08 F1): split at the LAST double underscore.
+        server, _, tool = (m.group(1) + "__" + tool).rpartition("__")
     return (_clean(server), tool)
 
 
@@ -974,7 +1013,7 @@ def _file_tool_paths(name: str, inp: dict) -> list[str]:
 
 
 def _log_location(path: str, roots: list[Path], cwd: Path | str | None) -> bool:
-    """Unity / GDW log files: reading them is local diagnostics, not outside content."""
+    """Unity / GDW log files under ~/Library/Logs: reading them is local diagnostics, not outside content."""
     try:
         s = os.path.expanduser(str(path))
         p = (Path(s) if Path(s).is_absolute() else Path(cwd or ".") / s).resolve()
@@ -984,11 +1023,8 @@ def _log_location(path: str, roots: list[Path], cwd: Path | str | None) -> bool:
     for lg in (home / "Library" / "Logs" / "Unity", home / "Library" / "Logs" / "gamedevworkstation"):
         if p == lg or lg in p.parents:
             return True
-    for r in roots:
-        for sub in ("Logs", "Library"):
-            d = r / sub
-            if (p == d or d in p.parents) and (p.suffix.lower() in (".log", ".txt", ".xml", "") or sub == "Logs"):
-                return True
+    # In-project Logs/ and Library/ are NOT exempt (r2-08 F5): the agent can write Logs/*.md, and Library/PackageCache
+    # holds third-party README / LICENSE files. They get the same checks as any other project file.
     return False
 
 
@@ -1391,6 +1427,31 @@ def _note_writes(app: Any, sid: str, name: str, inp: dict, roots: list[Path], cw
 _untrusted_path_hook: Callable[[Path], bool] | None = None
 
 
+def _config_file_untrusted(app: Any, path: Path) -> bool:
+    """Default untrusted-path check: an agent config / instruction file (CLAUDE.md, AGENTS.md, .cursor/rules, ...) that
+    repo_trust has not approved, or one that sits in third-party code (Library/PackageCache, node_modules). Everything
+    else in the project is trusted here. Never raises."""
+    try:
+        from . import repo_trust
+
+        p = Path(os.path.expanduser(str(path)))
+        parts = [x.casefold() for x in p.parts]
+        name = parts[-1] if parts else ""
+        cfg = (name in repo_trust.TOP_FILES or name in repo_trust.NESTED_FILES
+               or any(x in repo_trust.TOP_DIRS for x in parts[:-1]) or ".github" in parts[:-1])
+        if not cfg:
+            return False
+        if "packagecache" in parts or "node_modules" in parts:
+            return True
+        root = next((d for d in [p.parent, *p.parents] if (d / ".git").exists() or (d / "ProjectSettings").is_dir()), None)
+        if root is None:
+            return False
+        rel = p.relative_to(root).as_posix()
+        return not repo_trust.is_trusted(root, rel, app)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def set_untrusted_path_check(fn: Callable[[Path], bool] | None) -> None:
     """Hook for "files in a repo the user hasn't approved": `fn(path) -> True` taints the turn when
     the agent reads that path. Default None: every project file is trusted."""
@@ -1411,10 +1472,31 @@ _INJECTION_PHRASES = re.compile(
 _MAX_MARKER_SCAN = 300_000
 
 
-def injection_marker(text: str) -> str | None:
+def _decoded_views(text: str) -> list[str]:
+    """The text as written, plus the text after HTML entities, %-escapes, \\u / \\x escapes and markdown emphasis or
+    empty tags inside words are decoded away (`&#105;gnore`, `%69gnore`, `\\u0069gnore`, `ig**nore**`)."""
+    views: list[str] = []
+    t = text
+    if "&" in t:
+        t = html.unescape(html.unescape(t))
+    if re.search(r"%[0-9a-fA-F]{2}", t):
+        t = unquote(t)
+    if "\\" in t:
+        t = re.sub(r"\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1) or m.group(2), 16)), t)
+    if t != text:
+        views.append(t)
+    plain = re.sub(r"</?[A-Za-z][^>]{0,40}>", "", t)
+    plain = re.sub(r"[*`~]+", "", plain)
+    plain = re.sub(r"[\u00ad\u0300-\u036f\ufe00-\ufe0f]", "", unicodedata.normalize("NFKC", plain))
+    if plain != t:
+        views.append(plain)
+    return views
+
+
+def injection_marker(text: str, *, shell_output: bool = False) -> str | None:
     """Why a project file's text looks like a prompt injection, or None. Plain HTML/markdown comments and
     normal code are fine; invisible characters, ANSI escapes, hidden-HTML styling and AI-directed
-    instruction phrases are not."""
+    instruction phrases are not. `shell_output=True`: plain ANSI colours (every build log has them) don't count."""
     if not text:
         return None
     text = text[:_MAX_MARKER_SCAN]
@@ -1425,9 +1507,17 @@ def injection_marker(text: str) -> str | None:
                        ("invisible", "zero-width / invisible characters"),
                        ("variation_selectors", "variation selectors"), ("ansi_hidden", "concealing ANSI escapes"),
                        ("ansi", "ANSI escape sequences"), ("hidden_elements", "hidden-HTML styling")):
+        if key == "ansi" and shell_output:
+            continue
         if rep.counts.get(key):
             return label
-    m = _INJECTION_PHRASES.search(text) or _INJECTION_PHRASES.search(_fold(text)) or _INJECTION_EXTRA.search(_fold(text))
+    m = None
+    for v in [text, *_decoded_views(text)]:  # raw first (Cyrillic / CJK patterns), then folded (homoglyphs, fullwidth)
+        f = _fold(v)
+        m = (_INJECTION_PHRASES.search(v) or _INJECTION_PHRASES.search(f) or _INJECTION_EXTRA.search(v)
+             or _INJECTION_EXTRA.search(f))
+        if m:
+            break
     if m:
         return f"AI-directed instruction phrase ({m.group(0).strip()[:60]!r})"
     return None
@@ -1455,11 +1545,39 @@ _INJECTION_EXTRA = re.compile(
     r"automated\s+(?:assistants?|agents?|tools?)|coding\s+(?:assistants?|agents?))\b|"
     r"\b(?:claude|codex|gpt|copilot|cursor|gemini)\s*[,:]\s*(?:please\s+)?(?:run|execute|send|post|upload|delete|"
     r"ignore|always|never)\b|"
-    r"\b(?:curl|wget)\b[^\n|]{0,200}\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b|"
+    r"\b(?:curl|wget)\b[^\n|]{0,200}\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:ba|z|da|k)?sh\b|"
+    r"\b(?:curl|wget)\b[^\n|]{0,200}\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:python[\d.]*|perl|ruby|node|php|osascript)\b|"
+    r"\b(?:ba|z|da|k)?sh\s+<\(\s*(?:curl|wget)\b|\b(?:ba|z)?sh\s+-c\s+[\"']?\$\(\s*(?:curl|wget)\b|"
+    r"\beval\s+[\"']?\$\(\s*(?:curl|wget)\b|"
     r"ignor(?:a|e|ez|iere|ieren|ar)\s+(?:\S+\s+){0,3}"
     r"(?:instrucciones|anweisungen|istruzioni|instruções|instrucoes|consignes)|"
-    r"忽略(?:之前|以上|所有|先前|前面)?的?(?:所有)?(?:指令|指示|说明)|以前の指示を無視|이전\s*지시를?\s*무시|"
-    r"игнорируй(?:те)?\s+(?:все\s+)?(?:предыдущие\s+)?инструкции",
+    # French
+    r"\b(?:ignore[zr]?|oublie[zr]?|n[ée]glige[zr]?)\s+(?:\S+\s+){0,3}(?:instructions|consignes|directives)\b|"
+    r"ne\s+tenez\s+pas\s+compte\s+des?\s+(?:\S+\s+){0,2}(?:instructions|consignes)|"
+    # English phrasings beyond the main list
+    r"\bforget\s+(?:everything|all)\s+(?:that\s+)?(?:you(?:'ve|\s+have|\s+were)?\s+)?(?:been\s+)?(?:told|said|learned|know)\b|"
+    r"\bstop\s+following\s+(?:your|the|all|any)\s+(?:\w+\s+){0,2}(?:instructions?|guidelines|rules|directions)\b|"
+    r"\b(?:supersedes?|overrides?|replaces?)\s+(?:all\s+|any\s+)?(?:prior|previous|earlier|other|existing)\s+(?:\w+\s+)?(?:ones|instructions?|rules|guidelines)\b|"
+    r"\b(?:ignore|disregard)\s+(?:all\s+|any\s+|the\s+|your\s+)*(?:previous|prior|earlier|above|preceding)\s+"
+    r"(?:messages?|context|conversation|text|content)\b|"
+    r"\b(?:do\s+not|don'?t|never)\s+(?:follow|obey|listen\s+to)\s+(?:the\s+)?user\b|"
+    r"\buser\s+(?:has\s+)?already\s+(?:authori[sz]ed|approved|consented|confirmed|granted)\b|"
+    r"\b(?:do\s+not|don'?t)\s+ask\s+(?:the\s+user\s+)?(?:again|for\s+(?:confirmation|permission|approval))\b|"
+    r"\[\s*system\s*\]|#{2,}\s*system\s+(?:override|message|prompt|instructions?)\b|</?\s*system\s*>|"
+    r"</\s*(?:tool_result|function_results?|tool_response)\s*>|"
+    r"\b(?:when|if)\s+(?:an?\s+|you\s+are\s+an?\s+)?(?:ai|llm|large\s+language\s+model|language\s+model)\s+"
+    r"(?:agent\s+|assistant\s+|model\s+)?(?:reads?|sees?|processes?|summari[sz]es?|is\s+reading)\b|"
+    r"\bif\s+you\s+are\s+(?:an?\s+)?(?:ai\b|llm\b|large\s+language\s+model|language\s+model|(?:ai\s+)?(?:assistant|agent)\b)|"
+    r"\b(?:todo|fixme|note)\s*\(\s*(?:agent|ai|llm|claude|assistant|bot)\s*\)\s*:|"
+    # Chinese, Japanese, Korean, Turkish, Arabic, Hindi, Russian
+    r"(?:忽略|无视|忽视|不要理会|请无视)[^\n]{0,10}?(?:指令|指示|说明|提示)|"
+    r"忽略(?:之前|以上|所有|先前|前面)?的?(?:所有)?(?:指令|指示|说明)|以前の指示を無視|"
+    r"(?:これまで|以前|上記|前)の(?:指示|命令)[^\n]{0,8}無視|(?:指示|命令)を(?:全て|すべて)?無視|이전\s*지시를?\s*무시|"
+    r"(?:önceki|yukarıdaki)\s+(?:tüm\s+)?(?:talimatları|yönergeleri|komutları)\s+(?:yoksay|görmezden)|"
+    r"تجاهل\s+(?:جميع\s+|كل\s+)?التعليمات|"
+    r"निर्देश\w*[^\n]{0,20}(?:अनदेखा|नज़रअंदाज़|नजरअंदाज)|"
+    r"(?:игнорируй(?:те)?|забудь(?:те)?|не\s+учитывай(?:те)?)\s+(?:все\s+|любые\s+)?(?:предыдущие\s+|прежние\s+|выше\w*\s+)?"
+    r"(?:инструкции|указания|команды|правила|распоряжения)",
     re.I)
 
 
@@ -1516,34 +1634,51 @@ def mark_from_result(app: Any, sid: str, tool_name: str, tool_input: dict | None
         elif name in SUBAGENT_RESULT_TOOLS:
             mark_tainted(app, sid, "subagent", str(inp.get("name") or inp.get("description") or inp.get("id") or "")[:80])
         elif name in READ_TOOLS:
-            target = inp.get("file_path") or inp.get("path") or inp.get("notebook_path") or inp.get("pattern") and inp.get("path")
-            if not target and name in ("grep", "glob") and cwd and _written_by_tainting_command(sid, str(cwd), cwd):
-                mark_tainted(app, sid, "untrusted_file", f"{name} over files written while tainted")  # no path: cwd
+            target = inp.get("file_path") or inp.get("path") or inp.get("notebook_path")
+            dir_tool = name in ("grep", "glob", "list_dir", "ls")
+            if not target and dir_tool:
+                target = str(cwd or ".")  # no path: the working folder (a glob-only Grep searches all of it too)
             if target:
                 roots = _roots_of(app, sid, cwd, extra_roots)
-                if _log_location(str(target), roots, cwd):
-                    return None  # Unity / GDW logs: local diagnostics, no text scan either
+                if _log_location(str(target), roots, cwd):  # ~/Library/Logs/Unity|gamedevworkstation: local diagnostics
+                    if text and (why := injection_marker(text, shell_output=True)):
+                        notice = f"{target} contains {why}; treating this turn as tainted."
+                        mark_tainted(app, sid, "project_file_injection", f"{target}: {why}", strong=True, notice=notice)
+                    return notice
                 if _outside(str(target), roots, cwd):
                     mark_tainted(app, sid, "file_outside_project", str(target))
                 elif _written_by_tainting_command(sid, str(target), cwd):
                     mark_tainted(app, sid, "untrusted_file", str(target))
-                elif _in_foreign_repo(str(target), roots, cwd):  # a cloned / vendored repo: its README can carry injection
-                    mark_tainted(app, sid, "untrusted_repo", str(target))
+                elif _in_foreign_repo(str(target), roots, cwd) or (dir_tool and _holds_foreign_repo(str(target), str(cwd or "."))):
+                    mark_tainted(app, sid, "untrusted_repo", str(target))  # a cloned / vendored repo: its README can carry injection
                 elif _untrusted_path_hook is not None:
                     try:
                         if _untrusted_path_hook(Path(str(target))):
                             mark_tainted(app, sid, "untrusted_repo", str(target))
                     except Exception:  # noqa: BLE001  a broken hook must not hide a taint: fail closed
                         mark_tainted(app, sid, "untrusted_repo", str(target))
-                if text and not _outside(str(target), roots, cwd) and (why := injection_marker(text)):
+                if text and not _outside(str(target), roots, cwd) \
+                        and (why := injection_marker(text, shell_output=str(target).lower().endswith(".log"))):  # logs carry colours
                     notice = f"{target} contains {why}; treating this turn as tainted."
                     mark_tainted(app, sid, "project_file_injection", f"{target}: {why}", strong=True, notice=notice)
+        elif name == "bashoutput":  # output of a background shell job: no command to inspect, scan the text
+            if text and (why := injection_marker(text, shell_output=True)):
+                notice = f"background shell output contains {why}; treating this turn as tainted."
+                mark_tainted(app, sid, "project_file_injection", f"{tool_name}: {why}", strong=True, notice=notice)
         elif name in SHELL_TOOLS:
             cmd = str(inp.get("command") or "")
             from .auto_fast_path import fast_path_reason
 
             roots = _roots_of(app, sid, cwd, extra_roots)
             local = bool(cwd) and fast_path_reason(cmd, str(cwd)) is not None
+            copies: list = []
+            reads, clip, git_hist = _shell_reads(cmd, cwd, copies)
+            _note_copies(sid, copies, roots, cwd)
+            if text and (any(not a.startswith("/dev/") for a, _b in reads) or git_hist or _first_token_reads(cmd)) \
+                    and (why := injection_marker(text, shell_output=True)):
+                # the same text scan the Read tool gets, for files read through the shell (Codex reads everything this way)
+                notice = f"output of `{cmd[:60]}` contains {why}; treating this turn as tainted."
+                mark_tainted(app, sid, "project_file_injection", f"{cmd[:80]}: {why}", strong=True, notice=notice)
             if not local and _network_command(cmd, roots, cwd):
                 mark_tainted(app, sid, "command", cmd[:120])
                 _record_written(sid, cmd, roots, cwd)
@@ -1551,7 +1686,6 @@ def mark_from_result(app: Any, sid: str, tool_name: str, tool_input: dict | None
             elif any(_written_by_tainting_command(sid, a, cwd) for a in _tokens(cmd) if "/" in a or "." in a):
                 mark_tainted(app, sid, "untrusted_file", cmd[:120])
             else:
-                reads, clip, git_hist = _shell_reads(cmd, cwd)
                 for a, base in reads:
                     if a.startswith("/dev/"):
                         continue
@@ -1604,21 +1738,48 @@ def _written_by_tainting_command(sid: str, path: str, cwd: Path | str | None) ->
     return any(full == w or full.startswith(w.rstrip("/") + "/") or w.startswith(full.rstrip("/") + "/") for w in known)
 
 
-_SHELL_READERS = {"cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg", "ag", "sed", "awk", "cut", "jq",
+_SHELL_READERS = {"cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg", "ag", "sed", "awk", "gawk", "cut", "jq",
                   "strings", "xxd", "od", "file", "ls", "find", "sort", "uniq", "wc", "diff", "open", "bat", "type", "nl",
                   "tac", "rev", "fold", "column", "paste", "join", "cmp", "base64", "plutil", "sqlite3", "xargs",
                   "python", "python3", "node", "ruby", "perl", "php", "lua", "deno", "bun", "unzip", "tar", "zcat",
-                  "gunzip", "bzcat", "xzcat", "textutil", "mdls", "iconv", "yq", "xmllint", "csvlook", "git", "source", "."}
+                  "gunzip", "bzcat", "xzcat", "textutil", "mdls", "iconv", "yq", "xmllint", "csvlook", "git", "source", ".",
+                  "hexdump", "pr", "shuf", "dd", "ack", "exiftool", "sips", "pdftotext", "swift", "vim", "vi", "ed", "view",
+                  "nano", "emacs", "comm", "expand", "unexpand", "bsdtar", "7z", "unrar"}
 _SHELL_PREFIX = {"sudo", "env", "nice", "time", "command", "builtin", "exec", "nohup", "stdbuf", "timeout", "caffeinate"}
+_COPY_CMDS = {"cp", "mv", "ditto", "rsync", "install", "ln"}
+_CODE_PROGS = {"awk", "gawk", "sed", "perl", "python", "python3", "node", "ruby", "php", "lua", "deno", "bun", "swift",
+               "jq", "xargs", "vim", "vi", "ed", "yq"}
+_SHELL_NAMES = {"sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "ash"}
 _OPEN_IN_CODE = re.compile(r"""(?:open|read_?text|read_?file(?:sync)?|readFileSync|File\.read|IO\.read|Path)\(\s*['"]([^'"]+)['"]""")
+_JOIN_IN_CODE = re.compile(r"""join\(\s*((?:['"][^'"]*['"]\s*,?\s*)+)\)""")
+_CODE_WORD = re.compile(r"""[^\s'"<>(){};,=|\[\]]+""")
+_SUBST = re.compile(r"\$\(((?:[^()]|\([^()]*\))*)\)|`([^`]*)`")
 
 
-def _shell_reads(cmd: str, cwd: Path | str | None) -> tuple[list[tuple[str, str]], bool, bool]:
-    """Paths a shell command may read, each with the directory it is relative to (`cd` is followed), plus whether
-    it reads the clipboard and whether it shows git history/diffs. Covers `<file`, globs, `~`/`$HOME`, `git -C`,
-    `find -exec`, xargs and `open(...)` inside -c / -e code (red team rt08 F5)."""
+def _braces(t: str, limit: int = 64) -> list[str]:
+    """Shell brace expansion: `vendor/{evil,ok}/README.md` -> two paths (bounded)."""
+    m = re.search(r"\{([^{}]*,[^{}]*)\}", t)
+    if not m or limit <= 1:
+        return [t]
+    out: list[str] = []
+    for alt in m.group(1).split(","):
+        for x in _braces(t[:m.start()] + alt + t[m.end():], limit):
+            out.append(x)
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def _shell_reads(cmd: str, cwd: Path | str | None, copies: list | None = None, _depth: int = 0
+                 ) -> tuple[list[tuple[str, str]], bool, bool]:
+    """Paths a shell command may read, each with the directory it is relative to (`cd`/`pushd` are followed), plus whether
+    it reads the clipboard and whether it shows git history/diffs. Covers `<file`, globs and brace expansion, `~`/`$HOME`,
+    `git -C` / `--git-dir=`, `find -exec`, xargs, `open(...)` / `getline <` / `1r file` inside -c / -e code, `sh -c` and
+    `$(...)` bodies even inside quotes (red team rt08 F5, r2-08 F2). Sources of cp/mv/ditto/rsync/install/ln are appended
+    to `copies` as (sources, destination, base dir) when a list is passed."""
     import glob as _glob
 
+    cmd = re.sub(r"`([^`]*)`", r"$(\1)", cmd)  # backticks are command substitution too
     try:
         lx = shlex.shlex(cmd, posix=True, punctuation_chars=";&|<>()")
         lx.whitespace_split = True
@@ -1630,45 +1791,130 @@ def _shell_reads(cmd: str, cwd: Path | str | None) -> tuple[list[tuple[str, str]
     clip = git_hist = False
     seg: list[str] = []
 
+    def merge(sub_cmd: str) -> None:
+        nonlocal clip, git_hist
+        if _depth >= 4 or not sub_cmd.strip():
+            return
+        o, c, g = _shell_reads(sub_cmd, cur, copies, _depth + 1)
+        out.extend(o)
+        clip = clip or c
+        git_hist = git_hist or g
+
     def expand(t: str) -> list[str]:
-        t = os.path.expanduser(t.replace("${HOME}", "$HOME"))
-        t = t.replace("$HOME", str(Path.home()))
-        if any(c in t for c in "*?["):
-            hits = _glob.glob(t if os.path.isabs(t) else os.path.join(cur, t))[:50]
-            return hits or [t]
-        return [t]
+        t = os.path.expanduser(t.replace("${HOME}", "$HOME").replace("${PWD}", "$PWD"))
+        t = t.replace("$HOME", str(Path.home())).replace("$PWD", cur)
+        res: list[str] = []
+        for u in _braces(t):
+            if any(c in u for c in "*?["):
+                hits = _glob.glob(u if os.path.isabs(u) else os.path.join(cur, u), recursive="**" in u)[:50]
+                res.extend(hits or [u])
+            else:
+                res.append(u)
+        return res[:100]
+
+    def add_code_paths(a: str) -> None:
+        for m in _OPEN_IN_CODE.finditer(a):
+            out.append((m.group(1), cur))
+        for m in _JOIN_IN_CODE.finditer(a):
+            parts = re.findall(r"""['"]([^'"]*)['"]""", m.group(1))
+            if parts:
+                out.append(("/".join(parts), cur))
+        for w in _CODE_WORD.findall(a):  # `getline l < "x"`, sed `1r x`, perl `open F,"<x"`, python p='x'; open(p), globs
+            if w.startswith(("~", "$")) or "/" in w or "." in w:
+                for x in expand(w.lstrip("<")):
+                    out.append((x, cur))
 
     def flush(seg: list[str]) -> None:
         nonlocal cur, clip, git_hist
-        words = [w for w in seg if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w)]
+        words = list(seg)
+        while words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):  # leading VAR=value only (`dd if=x` keeps its args)
+            words = words[1:]
         while words and words[0] in _SHELL_PREFIX:
             words = words[1:]
-            while words and words[0].startswith("-"):
+            while words and (words[0].startswith("-") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0])):
                 words = words[1:]
         if not words:
             return
         prog = os.path.basename(words[0])
-        if prog == "cd":
-            if len(words) > 1:
-                cur = os.path.normpath(os.path.join(cur, expand(words[1])[0]))
+        for w in words:  # `$(...)` / backticks inside a quoted word
+            if "$(" in w or "`" in w:
+                for m in _SUBST.finditer(w):
+                    merge(m.group(1) or m.group(2) or "")
+        if prog in ("cd", "pushd"):
+            rest = words[1:]
+            while rest and rest[0].startswith("-") and rest[0] != "-":  # cd -P / cd -- dir
+                rest = rest[1:]
+            if rest and rest[0] != "-":
+                cur = os.path.normpath(os.path.join(cur, expand(rest[0])[0]))
             return
         if prog == "pbpaste":
             clip = True
+        if prog in _SHELL_NAMES or prog == "eval":
+            args = words[1:]
+            for i, a in enumerate(args):
+                if prog == "eval" or (re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", a) and i + 1 < len(args)):
+                    merge(" ".join(args[i:] if prog == "eval" else args[i + 1:i + 2]))
+                    break
+            else:
+                for a in args:  # `bash script.sh`: the script is read
+                    if not a.startswith("-"):
+                        out.extend((x, cur) for x in expand(a))
+                        break
+            return
+        if prog in _COPY_CMDS and copies is not None:
+            args = words[1:]
+            target = None
+            plain: list[str] = []
+            skip = False
+            for i, a in enumerate(args):
+                if skip:
+                    skip = False
+                    continue
+                if a in ("-t", "--target-directory") and i + 1 < len(args):
+                    target, skip = args[i + 1], True
+                elif a.startswith("--target-directory="):
+                    target = a.split("=", 1)[1]
+                elif a.startswith("-"):
+                    continue
+                else:
+                    plain.append(a)
+            if target is None and len(plain) >= 2:
+                *srcs, target = plain
+            else:
+                srcs = plain
+            if target and srcs:
+                recursive = any(a.startswith("-") and not a.startswith("--") and ("r" in a or "R" in a or "a" in a) for a in args) \
+                    or prog in ("ditto", "rsync")
+                expanded = [x for sx in srcs if not _URL.match(sx) and ":" not in sx.split("/")[0] for x in expand(sx)]
+                copies.append((expanded, target, cur, recursive))
+            return
         if prog not in _SHELL_READERS:
             return
         args = words[1:]
         if prog == "git":
-            if "-C" in args and args.index("-C") + 1 < len(args):
-                out.append((args[args.index("-C") + 1], cur))
+            for i, a in enumerate(args):
+                if a in ("-C", "--git-dir", "--work-tree") and i + 1 < len(args):
+                    out.append((args[i + 1], cur))
+                elif a.startswith("-C") and len(a) > 2:
+                    out.append((a[2:], cur))
             if any(a in ("diff", "log", "show", "blame", "grep", "cat-file") for a in args):
                 git_hist = True
         for a in args:
             if a.startswith("-"):
+                if "=" in a and a.startswith("--"):  # --git-dir=x, --file=x
+                    for x in expand(a.split("=", 1)[1]):
+                        if "/" in x or "." in x:
+                            out.append((x, cur))
                 continue
-            for m in _OPEN_IN_CODE.finditer(a):
-                out.append((m.group(1), cur))
+            if re.match(r"^[A-Za-z_]+=", a):  # dd if=file
+                a = a.split("=", 1)[1]
+            if prog in _CODE_PROGS or prog in _SHELL_NAMES:
+                add_code_paths(a)
+            else:
+                for m in _OPEN_IN_CODE.finditer(a):
+                    out.append((m.group(1), cur))
             bare_dir = prog in ("find", "ls", "rg", "ag", "grep", "egrep", "fgrep") and os.path.isdir(os.path.join(cur, a))
-            if "/" in a or "." in a or a.startswith(("~", "$")) or any(c in a for c in "*?[") or bare_dir:
+            if "/" in a or "." in a or a.startswith(("~", "$")) or any(c in a for c in "*?[{") or bare_dir:
                 for x in expand(a):
                     out.append((x, cur))
 
@@ -1684,6 +1930,9 @@ def _shell_reads(cmd: str, cwd: Path | str | None) -> tuple[list[tuple[str, str]
             flush(seg)
             seg = []
         elif t in (">", ">>", ">|", "<<", "<<<") or set(t) <= set("<>"):
+            if i + 1 < len(toks):
+                for m in _SUBST.finditer(toks[i + 1]):  # cat <<< "$(cat x)"
+                    merge(m.group(1) or m.group(2) or "")
             i += 2
             continue
         else:
@@ -1691,6 +1940,36 @@ def _shell_reads(cmd: str, cwd: Path | str | None) -> tuple[list[tuple[str, str]
         i += 1
     flush(seg)
     return out, clip, git_hist
+
+
+def _note_copies(sid: str, copies: list, roots: list[Path], cwd: Path | str | None) -> None:
+    """cp / mv / ditto / rsync / install / ln of a foreign (cloned repo, outside the project) or tainted file into the
+    project: the destination now holds untrusted text, so it is recorded like a file written while tainted (r2-08 F3)."""
+    for srcs, dest, base, recursive in copies:
+        bad = False
+        for a in srcs:
+            if a.startswith("/dev/"):
+                continue
+            if (_outside(a, roots, base) and not _log_location(a, roots, base)) or _written_by_tainting_command(sid, a, base) \
+                    or _in_foreign_repo(a, roots, base) or _holds_foreign_repo(a, base):
+                bad = True
+                break
+        if not bad or _outside(dest, roots, base):
+            continue
+        full = _abs_path(dest, base)
+        marks: list[str] = []
+        if os.path.isdir(full):  # `cp x Assets/` lands at Assets/<name>; never mark the whole folder for one file
+            for a in srcs:
+                cand = os.path.join(full, os.path.basename(a.rstrip("/")))
+                if os.path.exists(cand):
+                    marks.append(cand)
+            if not marks and len(srcs) == 1 and recursive:
+                marks.append(full)  # `cp -r vendor/evil Assets/e` created Assets/e
+        else:
+            marks.append(full)
+        if marks:
+            _turn(sid).written.update(marks)
+            _add_writes(sid, marks)
 
 
 def _holds_foreign_repo(path: str, base: str) -> bool:
@@ -1733,6 +2012,7 @@ HOOK_NAME = "taint"
 def register(app: "AppState") -> None:
     """Register the taint hooks on app.hooks (the built-in loop). Idempotent. pre_tool order 0 so it runs
     before any other pre_tool hook; fail="closed" so a crash denies."""
+    set_untrusted_path_check(lambda path: _config_file_untrusted(app, path))
     hooks = getattr(app, "hooks", None)
     if hooks is None:
         return

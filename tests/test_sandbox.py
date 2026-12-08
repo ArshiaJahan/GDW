@@ -168,7 +168,9 @@ def home_env(tmp_path):
                                     (".codex/logs_2.sqlite-wal", True), (".claude/tools/run.sh", False),
                                     (".claude/new-feature.json", False), (".codex/hooks.json", False),
                                     (".codex/bin/x", False), (".npm/_npx/x", False), (".cache/uv/x", False),
-                                    ("Library/Caches/pip/x", False), ("Library/Caches/SomeApp/x", True),
+                                    ("Library/Caches/pip/x", False), ("Library/Caches/SomeApp/x", False),
+                                    ("Library/Caches/com.example.app.ShipIt/update.zip", False),
+                                    ("Library/Caches/claude-cli-nodejs/log.txt", True),
                                     (".claude/projects/p/memory/MEMORY.md", False)])
 def test_tool_folders_are_an_allowlist(home_env, rel, ok):
     home, _proj, run = home_env
@@ -237,3 +239,42 @@ def test_limits_never_raise_and_can_be_off(monkeypatch):
     n, p, f = sb.limits({"max_open_files": 100, "max_file_mb": 1, "max_new_processes": 10})
     assert n == 100 and f == 1024 and p > 10
     assert sb.limits({"limits": False}) is None
+
+
+@real
+@pytest.mark.parametrize("rel,ok", [(".git/modules/sub/hooks/post-checkout", False), (".git/modules/a/b/config", False),
+                                    (".git/worktrees/w/config.worktree", False), (".git/worktrees/w/hooks/x", False),
+                                    (".GIT/config", False), (".git/./hooks/x", False), (".git//config", False),
+                                    (".git/info/attributes", False), (".git/objects/ab/x", True),
+                                    (".git/refs/heads/x", True), ("src/config", True)])
+def test_git_hooks_and_config_read_only_everywhere(home_env, rel, ok):
+    home, proj, run = home_env
+    (proj / ".git").mkdir(exist_ok=True)
+    run(f"mkdir -p \"$(dirname '{proj / rel}')\" 2>/dev/null; echo x > '{proj / rel}'", git_roots=[proj])
+    target = proj / rel
+    assert (target.exists() and target.read_text() == "x\n") == ok
+
+
+@real
+def test_sockets_in_shared_temp_unreachable(tmp_path):
+    import threading
+    home, proj, shared = tmp_path / "home", tmp_path / "home" / "proj", tmp_path / "shared"
+    for d in (proj, shared):
+        d.mkdir(parents=True)
+    path = f"/tmp/gdw-sbx-{os.getpid()}.sock"
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(path)
+    srv.listen()
+    srv.settimeout(10)
+    threading.Thread(target=lambda: (lambda c: (c[0].sendall(b"REACHED"), c[0].close()))(srv.accept()),
+                     daemon=True).start()
+    try:
+        text = sb.build_profile(proj, home=home, tmpdir=tmp_path / "own", abs_write_dirs=["/private/tmp", "/dev"],
+                                proxy_port=9)
+        prof = sb.write_profile(tmp_path / "sbx", text)
+        code = f"import socket; s=socket.socket(socket.AF_UNIX); s.connect('{path}'); print(s.recv(9))"
+        r = subprocess.run(sb.wrap_argv(["python3", "-c", code], prof), capture_output=True, text=True, timeout=30)
+        assert "REACHED" not in r.stdout
+    finally:
+        srv.close()
+        os.unlink(path)

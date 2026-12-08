@@ -26,7 +26,11 @@ it, so after the stop every process whose environment carries the session's mark
 keep the tree's process group or session are found by those ids (the usual `(cmd &)` daemon); only a process that
 also calls setsid() depends on the marker, and macOS hides the environment of SIP-protected binaries such as
 /bin/sh and /bin/sleep (their orphans are found through the group/session, not the env). `left` also
-lists marked processes that survived. kill_all sweeps every marked process (any session). Windows has no
+lists marked processes that survived. Processes that also shed the marker and detach (macOS) are found among the
+detached processes this app is responsible for (_escaped) and attributed to the session by what survives an
+escape: its folders (cwd), session-specific values left in their environment, or having started after the session's
+agents launched while no other session had agents running (_attribute); never by cwd alone, and ones that may belong
+to another session are left (reported as "unattributed") for kill_all. kill_all sweeps every marked process (any session). Windows has no
 environment scan here and no Job Object binding: only the parent tree and registered pids are reached.
 
 Routes (register): GET /api/kill-switch, POST /api/kill-switch {"action": "halt"|"resume"}.
@@ -87,8 +91,26 @@ def session_mark(sid: str) -> str:
     return m
 
 
+# sid -> [[start, end|None], ...]: spans of time in which the session had agents running (opened when an agent
+# subprocess is launched, closed when kill_session finishes). Lets kill_session tell whose a detached leftover is.
+_ACTIVE: dict[str, list[list[float | None]]] = {}
+
+
+def _open_span(sid: str) -> None:
+    spans = _ACTIVE.setdefault(sid, [])
+    if not spans or spans[-1][1] is not None:
+        spans.append([time.time(), None])
+
+
+def _close_span(sid: str) -> None:
+    for sp in _ACTIVE.get(sid, ()):
+        if sp[1] is None:
+            sp[1] = time.time()
+
+
 def agent_env_marker(sid: str) -> dict[str, str]:
     """{"GDW_SESSION_MARK": value}: merge into the env of every agent subprocess of session `sid`."""
+    _open_span(sid)
     return {MARK_VAR: session_mark(sid)}
 
 
@@ -339,6 +361,97 @@ def _session_dirs(app, sid: str) -> list[str]:
     return out
 
 
+def _env_text(pid: int) -> str:
+    """The process's environment as one string (macOS `ps -E`; empty where it can't be read, e.g. SIP binaries)."""
+    try:
+        r = subprocess.run(["ps", "-E", "-ww", "-o", "command=", "-p", str(int(pid))], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=5, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return r.stdout
+
+
+def _sid_needles(sid: str) -> list[str]:
+    """Strings that only appear in the environment of an agent of session `sid` (its own temp / data folder, its
+    key-broker base URL). A hijacked agent that drops the marker usually still carries them."""
+    from urllib.parse import quote
+
+    q = quote(sid, safe="")
+    return [f"claude_code/{sid}/", f"claude_code/{sid} ", f"/broker/anthropic/{q}", f"/broker/openai/{q}",
+            f"/broker/claude_oauth/{q}"]
+
+
+def _known_sids(app, extra: set[str] = frozenset()) -> set[str]:  # type: ignore[assignment]
+    sids = set(_ACTIVE) | set(_MARKS) | set(app.__dict__.get(PIDS_KEY, {})) | set(extra)
+    try:
+        sids |= set(app.runner.running)
+    except Exception:  # noqa: BLE001
+        pass
+    return sids
+
+
+def _present(app, sid: str) -> bool:
+    """Does the session still have anything of its own alive (a running turn, a registered or marked process)?"""
+    try:
+        t = app.runner.running.get(sid)
+        if t is not None and not t.done():
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    table = process_table()
+    if any(p in table and _live(table[p][2]) for p in _roots(app, sid)):
+        return True
+    return bool(sid in _MARKS and _marked_pids(_MARKS[sid]))
+
+
+def _was_active(sid: str, t: float) -> bool:
+    return any(a <= t and (b is None or b >= t) for a, b in _ACTIVE.get(sid, ()))
+
+
+def _attribute(app, sid: str, pid: int, dirs: list[str], launched: float | None, others: set[str]) -> bool | None:
+    """Does the detached process `pid` belong to session `sid`? True / False, or None when it can't be told.
+    Never by cwd alone (an agent can chdir anywhere): (1) its cwd is in the session's folders, (2) its environment names
+    this session (not another one), (3) it started after this session's agents launched and no other session had agents
+    running at that moment."""
+    cwd = _cwd(pid)
+    if cwd:
+        real = os.path.realpath(cwd)
+        if any(real == os.path.realpath(d) or real.startswith(os.path.realpath(d) + os.sep) for d in dirs):
+            return True
+    env = _env_text(pid)
+    if env:
+        if any(n in env for n in _sid_needles(sid)):
+            return True
+        if any(n in env for o in others for n in _sid_needles(o)):
+            return False
+    began = start_time(pid)
+    if began is None or launched is None or began < launched:
+        return False
+    if any(_was_active(o, began) for o in others):
+        return None  # another session's agents were running too: not ours to kill on a guess
+    return True
+
+
+def _escaped_for_session(app, sid: str, snap: dict[int, float | None]) -> tuple[set[int], set[int]]:
+    """(detached processes of session `sid` that shed the marker, ones that may be another session's or ours)."""
+    cands = _escaped()
+    if not cands:
+        return set(), set()
+    starts = [t for t in [*(sp[0] for sp in _ACTIVE.get(sid, ())), *(snap.values())] if t is not None]
+    launched = min(starts) if starts else None
+    others = _known_sids(app) - {sid}
+    for o in others:  # a session whose agents are all gone ends its open span (as of now: the safe direction)
+        if any(sp[1] is None for sp in _ACTIVE.get(o, ())) and not _present(app, o):
+            _close_span(o)
+    mine: set[int] = set()
+    unsure: set[int] = set()
+    dirs = _session_dirs(app, sid)
+    for pid in cands:
+        v = _attribute(app, sid, pid, dirs, launched, others)
+        (mine if v else unsure if v is None else set()).add(pid)
+    return mine, unsure
+
+
 def _snapshot(roots: set[int], mark: str | None = None) -> dict[int, float | None]:
     """pid -> start time, for the roots and all their descendants (parent tree), plus every process carrying
     the session marker `mark` (daemonized orphans no longer in the tree)."""
@@ -481,14 +594,19 @@ async def kill_session(app, sid: str, reason: str = "") -> dict:
         await _step("subagents.stop_session", mgr.stop_session(sid))
     # Processes that appeared while we were stopping: add the new descendants of the old roots.
     snap = {**await asyncio.to_thread(lambda: _snapshot(set(snap), mark)), **snap}
-    dirs = _session_dirs(app, sid)
-    if dirs:  # processes that shed the marker and detached, working in this session's folders
-        snap.update({p: start_time(p) for p in await asyncio.to_thread(_escaped, dirs)})
+    # Processes that shed the marker, setsid()'d and may have chdir()'d away: found among the detached processes the
+    # app is responsible for and attributed to this session without relying on cwd (see _attribute).
+    esc, unsure = await asyncio.to_thread(_escaped_for_session, app, sid, snap)
+    snap.update({p: start_time(p) for p in esc})
     killed, left = await _sweep(snap, frozenset(await asyncio.to_thread(_marked_pids, mark)) if mark else frozenset())
     if mark:  # orphans that appeared or reparented meanwhile: sweep by marker until none is left
         killed, left = await _sweep_marked(mark, killed, left)
     app.__dict__.get(PIDS_KEY, {}).pop(sid, None)
+    _close_span(sid)
     res = {"session": sid, "stopped": bool(stopped), "killed": killed, "left": left, "reason": reason}
+    if unsure := sorted(p for p in unsure if p not in set(killed)):
+        res["unattributed"] = unsure  # detached leftovers that may belong to another session: only kill_all ends them
+        log.warning("kill switch: detached processes not attributed to session %s were left: %s", sid, unsure)
     app.bus.publish("security.kill", res, sid)
     if left:
         log.error("kill switch: processes still alive for session %s: %s", sid, left)

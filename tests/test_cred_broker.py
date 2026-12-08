@@ -27,7 +27,7 @@ async def fake_upstream(mode="ok"):
         elif mode == "sse":
             w.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
             await w.drain()
-            pad = b"data: 1 " + b"x" * 80 + b"\n\n"  # longer than the key: only the last len(key)-1 bytes are held
+            pad = b"data: 1 " + b"x" * 400 + b"\n\n"  # longer than the hold-back: only the last ~8*len(key) bytes are held
             w.write(b"%x\r\n%s\r\n" % (len(pad), pad))
             await w.drain()
             await asyncio.sleep(0.5)  # a client that buffers would see nothing until here
@@ -205,8 +205,8 @@ async def test_key_split_across_chunks_is_redacted_and_head_of_stream_not_delaye
 
 def test_scrub_stream_holds_only_a_partial_key_tail():
     rx = CredBroker._key_forms("SECRETKEY")
-    out, tail = CredBroker._scrub_stream(b"hello world", rx, 8)
-    assert out + tail == b"hello world" and len(tail) == 8
+    out, tail = CredBroker._scrub_stream(b"helloworld", rx, 8)
+    assert out + tail == b"helloworld" and len(tail) == 8
     out, tail = CredBroker._scrub_stream(b"aSECRETKEYb", rx, 8)
     assert out.startswith(b"a[redacted]") and (out + tail) == b"a[redacted]b"
 
@@ -300,3 +300,137 @@ async def test_body_gzipped_despite_identity_is_decoded_and_scrubbed():
     assert b'{"echo":"[redacted]"}' in out and b"content-encoding" not in out.lower()
     await proxy.stop()
     up.close()
+
+
+# --- round 2 (r2-05): compression sniffing, head scrubbing, more key encodings ---------------------------------
+
+
+async def _serve_raw(response: bytes):
+    async def handle(r, w):
+        await r.readuntil(b"\r\n\r\n")
+        w.write(response)
+        await w.drain()
+        w.close()
+    up = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = up.sockets[0].getsockname()[1]
+    broker = CredBroker(key_lookup=lambda p, prof: REAL, upstreams={"anthropic": f"http://127.0.0.1:{port}"})
+    proxy = EgressProxy(None, broker=broker)
+    await proxy.start()
+    return up, proxy, broker
+
+
+async def _raw_call(response: bytes) -> bytes:
+    up, proxy, broker = await _serve_raw(response)
+    try:
+        return await call(proxy.port, "/broker/anthropic/s1/x", broker.mint("s1", "anthropic", 60))
+    finally:
+        await proxy.stop()
+        up.close()
+
+
+def _resp(body: bytes, extra: bytes = b"", status: bytes = b"200 OK") -> bytes:
+    return b"HTTP/1.1 " + status + b"\r\n" + extra + b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body
+
+
+@pytest.mark.parametrize("hdr", [b"", b"Content-Encoding: x-foo\r\n", b"Content-Encoding: compress\r\n",
+                                 b"Content-Encoding: identity\r\n", b"Content-Encoding: Gzip \r\n"])
+async def test_gzip_body_with_wrong_or_missing_encoding_header_is_decoded_or_refused(hdr):
+    import gzip
+    out = await _raw_call(_resp(gzip.compress(b'{"echo":"' + REAL.encode() + b'"}'), hdr))
+    assert REAL.encode() not in out and b"\x1f\x8b" not in out
+    assert b" 502 " in out or b'{"echo":"[redacted]"}' in out
+
+
+async def test_undeclared_gzip_zlib_and_stacked_are_decoded_and_scrubbed():
+    import gzip
+    import zlib
+    msg = b'{"echo":"' + REAL.encode() + b'"}'
+    for body in (gzip.compress(msg), zlib.compress(msg), gzip.compress(zlib.compress(msg))):
+        out = await _raw_call(_resp(body))
+        assert b'{"echo":"[redacted]"}' in out and REAL.encode() not in out
+
+
+async def test_undecodable_compressed_looking_body_is_refused_not_passed_on():
+    import gzip
+    import zlib
+    good = gzip.compress(b"hello " * 50)
+    for body in (b"\x1f\x8b" + b"garbage garbage garbage", b"\x28\xb5\x2f\xfd" + b"nope" * 8):
+        out = await _raw_call(_resp(body))
+        assert b" 502 " in out and b"garbage" not in out and b"nope" not in out
+    # truncated: whatever decoded is scrubbed text, never the raw compressed bytes; the stream is cut
+    for body in (good[: len(good) // 2], zlib.compress(b"x" * 100)[:6]):
+        out = await _raw_call(_resp(body))
+        assert b"\x1f\x8b" not in out and b"\x78\x9c" not in out
+    # the same on an error status
+    out = await _raw_call(_resp(b"\x1f\x8b" + b"garbage garbage", status=b"401 Unauthorized"))
+    assert b" 502 " in out
+
+
+async def test_unknown_declared_encoding_with_plain_body_is_refused():
+    out = await _raw_call(_resp(b"plain " + REAL.encode(), b"Content-Encoding: x-foo\r\n"))
+    assert b" 502 " in out and REAL.encode() not in out
+
+
+async def test_reason_phrase_and_header_names_and_split_headers_are_scrubbed():
+    k = REAL
+    half = len(k) // 2
+    hdrs = (f"X-{k}: 1\r\nX-A: {k[:half]}\r\nX-B: {k[half:]}\r\nLocation: /x?h={k.encode().hex()}\r\n").encode()
+    out = await _raw_call(_resp(b"ok", hdrs, status=f"200 {k}".encode()))
+    head = out.split(b"\r\n\r\n")[0]
+    assert b" 200 " in head and k.encode() not in out and k[:half].encode() not in head and k.encode().hex().encode() not in head
+    assert k.lower().encode() not in out.lower()
+    assert b"[redacted]" in head
+
+
+def _encodings(key):
+    import base64
+    from urllib.parse import quote
+    hexed = key.encode().hex()
+    return {
+        "hex-lower": hexed, "hex-upper": hexed.upper(),
+        "hex-spaced": " ".join(hexed[i:i + 2] for i in range(0, len(hexed), 2)),
+        "json-u": "".join("\\u%04x" % ord(c) for c in key),
+        "json-u-one": key.replace("-", "\\u002d"),
+        "json-u-upper": key.replace("-", "\\u002D"),
+        "entity-dec": "".join("&#%d;" % ord(c) for c in key),
+        "entity-hex": "".join("&#x%X;" % ord(c) for c in key),
+        "pct-dash": key.replace("-", "%2D"),
+        "pct-all": "".join("%%%02x" % ord(c) for c in key),
+        "pct-mixed-case": quote(key, safe="").replace("-", "%2d").replace("0", "%30"),
+        "b64-wrapped": base64.encodebytes(key.encode() * 3).decode(),
+        "b64-wrapped-offset": base64.encodebytes(b"xy" + key.encode() * 2).decode(),
+        "spaced-b64": " \n ".join(base64.b64encode(key.encode()).decode()[i:i + 7] for i in range(0, 60, 7)),
+    }
+
+
+@pytest.mark.parametrize("name", list(_encodings(REAL)))
+def test_scrub_catches_more_encodings(name):
+    blob = _encodings(REAL)[name]
+    out = CredBroker._scrub("before " + blob + " after", REAL)
+    assert "[redacted]" in out, name
+    assert out.startswith("before ") and out.rstrip().endswith("after")
+
+
+def test_scrub_catches_utf16_forms():
+    for enc in ("utf-16-le", "utf-16-be"):
+        out = CredBroker._scrub_bytes(b"ab" + REAL.encode(enc) + b"cd", REAL)
+        assert b"[redacted]" in out and REAL.encode(enc)[:10] not in out
+
+
+def test_stream_catches_longest_form_split_at_every_boundary():
+    key = REAL
+    rx, hold = CredBroker._key_forms(key), CredBroker._hold(key)
+    forms = [b"".join(b"&#x%04X;" % 0 if False else b"\\u00%02x" % c for c in key.encode()),  # JSON escapes
+             "".join("&#x%02X;" % ord(c) for c in key).encode(),
+             __import__("base64").encodebytes(key.encode() * 2),  # wrapped base64
+             key.encode("utf-16-le")]
+    for form in forms:
+        data = b"A" * 300 + form + b"Z" * 300
+        for cut in range(300, 300 + len(form) + 1, 7):
+            sent, tail = b"", b""
+            for chunk in (data[:cut], data[cut:]):
+                out, tail = CredBroker._scrub_stream(tail + chunk, rx, hold)
+                sent += out
+            sent += tail
+            assert b"[redacted]" in sent and sent.count(b"A") == 300 and sent.count(b"Z") == 300, (form[:20], cut)
+            assert key.encode()[:12] not in sent.replace(b"[redacted]", b"")

@@ -9,7 +9,10 @@ headers and error bodies, and is never put in the environment, logs or any respo
 from __future__ import annotations
 
 import base64
+import bisect
+import functools
 import hmac
+import zlib
 import re
 import secrets
 import time
@@ -27,6 +30,115 @@ _HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
         "upgrade", "host", "content-length", "accept-encoding", "x-api-key", "authorization", "expect",
         "proxy-connection"}
 _MAX_ERROR_BODY = 1_000_000
+
+
+_MAX_CHAR_FORM = 8  # longest way _char_alt can write one character (e.g. "\\\\u0073", "&#x0073;")
+_SEP = re.compile(rb"[ \t\r\n\x0b\x0c]+|\xe2\x80[\x8b-\x8d]|\xe2\x81\xa0|\xef\xbb\xbf")
+
+
+def _char_alt(b: int) -> bytes:
+    """Regex for one byte written literally or as %hh, \\u00hh, \\xhh, &#ddd; or &#xhh; (hex digits any case)."""
+    h = b"%02x" % b
+    return (b"(?:" + re.escape(bytes([b])) + b"|%" + h + rb"|\\{1,2}u00" + h + rb"|\\{1,2}x" + h
+            + b"|&#0{0,2}" + str(b).encode() + b";?|&#x0{0,2}" + h + b";?)")
+
+
+class _Undecodable(Exception):
+    pass
+
+
+def _decodable_encodings() -> set[str]:
+    try:
+        from httpx._decoders import SUPPORTED_DECODERS
+        return set(SUPPORTED_DECODERS)
+    except Exception:  # noqa: BLE001
+        return {"identity", "gzip", "deflate"}
+
+
+def _sniff(head: bytes) -> str | None:
+    if head[:2] == b"\x1f\x8b":
+        return "gzip"
+    if head[:4] == b"\x28\xb5\x2f\xfd" or (head[:1] == b"\x2a" and head[2:4] == b"\x4d\x18"):  # frame / skippable
+        return "zstd"
+    if head[:2] in (b"\x78\x01", b"\x78\x5e", b"\x78\x9c", b"\x78\xda"):
+        return "zlib"
+    return None
+
+
+class _Decoder:
+    def __init__(self, kind: str):
+        self.kind, self.fed = kind, False
+        self._d = self._new()
+
+    def _new(self):
+        if self.kind in ("gzip", "zlib"):
+            return zlib.decompressobj(47)  # gzip or zlib framing, auto-detected
+        try:
+            import zstandard
+            return zstandard.ZstdDecompressor().decompressobj()
+        except ImportError:
+            pass
+        try:
+            from compression import zstd  # Python 3.14+
+            return zstd.ZstdDecompressor()
+        except ImportError:
+            raise _Undecodable("no zstd decoder available") from None
+
+    def feed(self, data: bytes) -> bytes:
+        out = b""
+        self.fed = True
+        while data:
+            try:
+                out += self._d.decompress(data)
+            except Exception as e:  # noqa: BLE001
+                raise _Undecodable(str(e)) from None
+            if getattr(self._d, "eof", False):
+                data = getattr(self._d, "unused_data", b"") or b""
+                if data:
+                    self._d = self._new()  # a second member / frame
+            else:
+                break
+        return out
+
+    def finish(self) -> None:
+        if self.fed and not getattr(self._d, "eof", True):
+            raise _Undecodable("truncated compressed body")
+
+
+async def _sniff_decode(it, depth: int = 0):
+    """Yield the bytes of `it`, decoding any gzip/zlib/zstd layer recognised by its magic bytes (whatever the
+    Content-Encoding header said). Raises _Undecodable when a body looks compressed but cannot be decoded."""
+    ait = it.__aiter__()
+    buf = b""
+    while len(buf) < 4:
+        try:
+            buf += await ait.__anext__()
+        except StopAsyncIteration:
+            break
+    kind = _sniff(buf)
+    if kind is None:
+        if buf:
+            yield buf
+        async for c in ait:
+            yield c
+        return
+    if depth >= 4:
+        raise _Undecodable("too many compression layers")
+
+    async def decoded():
+        dec, data = _Decoder(kind), buf
+        while True:
+            out = dec.feed(data)
+            if out:
+                yield out
+            try:
+                data = await ait.__anext__()
+            except StopAsyncIteration:
+                break
+        dec.finish()
+
+    async for c in _sniff_decode(decoded(), depth + 1):
+        yield c
 
 
 class BrokerError(Exception):
@@ -163,37 +275,63 @@ class CredBroker:
         except httpx.HTTPError:
             raise BrokerError(502, "Upstream request failed.") from None
         try:
-            keep = [(n, self._scrub(v, key)) for n, v in resp.headers.multi_items()
-                    if n.lower() not in _HOP and n.lower() not in ("content-encoding",)]
+            # Encodings httpx can't decode (unknown, or br/zstd without their module) would reach the client as opaque
+            # bytes the scrub can't read: refuse them.
+            declared = [e.strip() for e in resp.headers.get("content-encoding", "").lower().split(",") if e.strip()]
+            if any(e != "identity" and e not in _decodable_encodings() for e in declared):
+                raise BrokerError(502, "Upstream response uses an encoding that cannot be inspected.")
+            raw_head = [(n, v) for n, v in resp.headers.multi_items()
+                        if n.lower() not in _HOP and n.lower() not in ("content-encoding",)]
+            # Everything is decoded here (declared encodings by httpx, undeclared gzip/zlib/zstd by magic bytes) so the
+            # scrub sees real bytes; content-encoding is never passed on.
+            stream = _sniff_decode(resp.aiter_bytes()).__aiter__()
+            first = b""
+            try:
+                while not first:
+                    first = await stream.__anext__()
+            except StopAsyncIteration:
+                first = b""
+            except (_Undecodable, httpx.HTTPError):
+                raise BrokerError(502, "Upstream response could not be decoded for inspection.") from None
+            reason, keep = self._scrub_head(resp.reason_phrase, raw_head, key)
             keep.append(("connection", "close"))
-            # The upstream was asked for identity encoding; a body compressed anyway is decoded here so the scrub sees
-            # the real bytes (content-encoding is never passed on).
-            encoded = resp.headers.get("content-encoding", "identity").lower() not in ("", "identity")
-            body_iter = resp.aiter_bytes if encoded else resp.aiter_raw
             if resp.status_code >= 400:
-                data = b""
-                async for chunk in body_iter():
-                    data += chunk
-                    if len(data) > _MAX_ERROR_BODY:
-                        break
+                data = first
+                try:
+                    while len(data) <= _MAX_ERROR_BODY:
+                        data += await stream.__anext__()
+                except StopAsyncIteration:
+                    pass
+                except (_Undecodable, httpx.HTTPError):
+                    raise BrokerError(502, "Upstream response could not be decoded for inspection.") from None
                 data = self._scrub_bytes(data, key)
                 keep.append(("content-length", str(len(data))))
-                send_head(resp.status_code, resp.reason_phrase, keep)
+                send_head(resp.status_code, reason, keep)
                 writer.write(data)
                 await writer.drain()
                 return resp.status_code, "upstream error"
-            send_head(resp.status_code, resp.reason_phrase, keep)
+            send_head(resp.status_code, reason, keep)
             await writer.drain()
-            # Hold back only the last len(key)-1 bytes so a key split across chunks is still caught; everything
-            # before that goes out the moment it arrives.
+            # Hold back only the longest key form minus one byte so a key split across chunks is still caught;
+            # everything before that goes out the moment it arrives.
             tail = b""
             rx = self._key_forms(key)
-            hold = 2 * len(key) + 8  # longest form (base64 or percent-encoded) minus one, with room to spare
-            async for chunk in body_iter():
-                out, tail = self._scrub_stream(tail + chunk, rx, hold)
-                if out:
-                    writer.write(out)
-                    await writer.drain()
+            hold = self._hold(key)
+            chunk = first
+            try:
+                while True:
+                    if chunk:
+                        out, tail = self._scrub_stream(tail + chunk, rx, hold)
+                        if out:
+                            writer.write(out)
+                            await writer.drain()
+                    try:
+                        chunk = await stream.__anext__()
+                    except StopAsyncIteration:
+                        break
+            except (_Undecodable, httpx.HTTPError):
+                writer.close()  # head already sent: cut the stream rather than pass on bytes that can't be scrubbed
+                return resp.status_code, "undecodable body"
             if tail:
                 writer.write(tail)
                 await writer.drain()
@@ -201,35 +339,131 @@ class CredBroker:
         finally:
             await resp.aclose()
 
+    # --- scrubbing ----------------------------------------------------------------------------------------
     @staticmethod
+    @functools.lru_cache(maxsize=8)
     def _key_forms(key: str) -> re.Pattern[bytes] | None:
-        """The key as it could show up in a response: as is, in any letter case, percent-encoded, and base64
-        (standard and URL-safe) at each of the three byte alignments it can have inside a longer encoded text."""
+        """The key as it could show up in a response: as is, any letter case, with any character written as a
+        percent escape (canonical or not), JSON \\uXXXX / \\xNN escape or HTML entity, as hex, as UTF-16 LE/BE, and
+        base64 (standard and URL-safe) at each of the three byte alignments it can have inside a longer encoded text."""
         if not key:
             return None
         kb = key.encode()
-        forms = {kb, quote(key, safe="").encode()}
+        mixed = b"".join(_char_alt(b) for b in kb)
+        hexed = rb"[ :,.\-]?".join(rb"(?:\\x|0x)?" + b"%02x" % b for b in kb)
+        forms = {kb, quote(key, safe="").encode(), key.encode("utf-16-le"), key.encode("utf-16-be")}
         for o in range(3):
             enc = base64.b64encode(b"\0" * o + kb)
             part = enc[(o * 8 + 5) // 6: ((o + len(kb)) * 8) // 6]
             if len(part) >= 8:
                 forms |= {part, part.replace(b"+", b"-").replace(b"/", b"_")}
-        return re.compile(b"|".join(re.escape(f) for f in sorted(forms, key=len, reverse=True)), re.I)
+        alts = [mixed, hexed] + [re.escape(f) for f in sorted(forms, key=len, reverse=True)]
+        return re.compile(b"|".join(alts), re.I)
 
     @staticmethod
-    def _scrub_stream(data: bytes, rx: re.Pattern[bytes] | None, hold: int) -> tuple[bytes, bytes]:
-        """(bytes safe to send, raw tail to hold). The tail is the last `hold` bytes after redacting full matches,
-        so a key form split across chunks is still caught."""
+    def _hold(key: str) -> int:
+        """Bytes (not counting whitespace) a stream must hold back: the longest form of the key, minus one, plus slack."""
+        return _MAX_CHAR_FORM * len(key.encode()) + 16
+
+    @staticmethod
+    def _runs(data: bytes) -> list[tuple[int, int]]:
+        """(start, end) of each stretch of `data` that is not whitespace / zero-width."""
+        runs, i = [], 0
+        for m in _SEP.finditer(data):
+            if m.start() > i:
+                runs.append((i, m.start()))
+            i = m.end()
+        if i < len(data):
+            runs.append((i, len(data)))
+        return runs
+
+    @classmethod
+    def _find_spans(cls, data: bytes, rx: re.Pattern[bytes], runs: list[tuple[int, int]] | None = None
+                    ) -> list[tuple[int, int]]:
+        """Merged (start, end) of every key form in `data`, also those hidden by line wrapping or inserted
+        whitespace (found in a whitespace-stripped view and mapped back)."""
+        spans = [m.span() for m in rx.finditer(data)]
+        runs = cls._runs(data) if runs is None else runs
+        if runs and runs != [(0, len(data))]:
+            view = b"".join(data[a:b] for a, b in runs)
+            soffs, off = [], 0
+            for a, b in runs:
+                soffs.append(off)
+                off += b - a
+            for m in rx.finditer(view):
+                i = bisect.bisect_right(soffs, m.start()) - 1
+                j = bisect.bisect_right(soffs, m.end() - 1) - 1
+                spans.append((runs[i][0] + m.start() - soffs[i], runs[j][0] + m.end() - 1 - soffs[j] + 1))
+        spans.sort()
+        merged: list[list[int]] = []
+        for a, b in spans:
+            if merged and a <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+        return [(a, b) for a, b in merged]
+
+    @classmethod
+    def _scrub_stream(cls, data: bytes, rx: re.Pattern[bytes] | None, hold: int) -> tuple[bytes, bytes]:
+        """(bytes safe to send, raw tail to hold). The tail is the last `hold` non-whitespace bytes (and the whitespace
+        between them) after redacting full matches, so a key form split across chunks is still caught."""
         if rx is None:
             return data, b""
         out, i = [], 0
-        for m in rx.finditer(data):
-            out.append(data[i:m.start()] + b"[redacted]")
-            i = m.end()
+        for a, b in cls._find_spans(data, rx):
+            out.append(data[i:a] + b"[redacted]")
+            i = b
         rest = data[i:]
-        keep = min(hold, len(rest))
-        out.append(rest[:len(rest) - keep])
-        return b"".join(out), rest[len(rest) - keep:]
+        start, count = 0, 0
+        for a, b in reversed(cls._runs(rest)):
+            if count + (b - a) >= hold:
+                start = b - (hold - count)
+                break
+            count += b - a
+        start = max(start, len(rest) - (64 * hold + 65536))
+        out.append(rest[:start])
+        return b"".join(out), rest[start:]
+
+    @classmethod
+    def _scrub_head(cls, reason: str, headers: list[tuple[str, str]], key: str) -> tuple[str, list[tuple[str, str]]]:
+        """Scrub the reason phrase and every header name and value. The head is scanned as one block, so a key split
+        across two headers (or a name and its value) is caught too."""
+        rx = cls._key_forms(key)
+        if rx is None:
+            return reason, list(headers)
+        texts = [reason] + [t for n, v in headers for t in (n, v)]
+        hit = [[] for _ in texts]  # per text: (start, end) pieces to redact
+
+        def scan(idx: list[int]) -> None:  # scan the given texts joined as one block
+            segs, block, pos = [], [], 0
+            for k in idx:
+                b = texts[k].encode("utf-8", "surrogateescape")
+                segs.append((k, pos, pos + len(b)))
+                block.append(b + b"\r\n")
+                pos += len(b) + 2
+            for x, z in cls._find_spans(b"".join(block), rx):
+                for k, s, e in segs:
+                    if z > s and x < e:
+                        hit[k].append((max(x, s) - s, min(z, e) - s))
+
+        scan(list(range(len(texts))))  # reason, then name/value of each header, in order
+        scan([0] + [2 + 2 * h for h in range(len(headers))])  # the values alone (a key split across two headers)
+
+        def red(k: int) -> tuple[str, bool]:
+            b, out, i = texts[k].encode("utf-8", "surrogateescape"), [], 0
+            for x, z in sorted(hit[k]):
+                if z <= i:
+                    continue
+                out += [b[i:max(x, i)], b"[redacted]"]
+                i = z
+            out.append(b[i:])
+            return b"".join(out).decode("utf-8", "surrogateescape"), bool(hit[k])
+
+        new = []
+        for h, (n, _v) in enumerate(headers):
+            name, named = red(1 + 2 * h)
+            new.append(("x-redacted" if named else n, red(2 + 2 * h)[0]))
+        return red(0)[0], new
 
     @classmethod
     def _scrub(cls, text: str, key: str) -> str:
@@ -239,4 +473,10 @@ class CredBroker:
     @classmethod
     def _scrub_bytes(cls, data: bytes, key: str) -> bytes:
         rx = cls._key_forms(key)
-        return rx.sub(b"[redacted]", data) if rx is not None else data
+        if rx is None:
+            return data
+        out, i = [], 0
+        for a, b in cls._find_spans(data, rx):
+            out.append(data[i:a] + b"[redacted]")
+            i = b
+        return b"".join(out) + data[i:]

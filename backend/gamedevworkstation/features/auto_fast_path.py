@@ -493,6 +493,19 @@ def _git_parse(args: list, short: str, short_arg: str, long: set, long_val: set,
     return pos
 
 
+_SECRET_DIRS = {"secrets", "secret", ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".vault"}
+
+
+def _secret_pathspec(path: str) -> bool:
+    from ..egress import is_secret_file
+
+    t = path.strip()
+    if not t or t == "--":
+        return False
+    parts = [x for x in t.replace("\\", "/").split("/") if x]
+    return is_secret_file(t) or any(x.lower() in _SECRET_DIRS for x in parts)
+
+
 def _check_git(args: list, ctx: _Ctx) -> None:
     rest = list(args)
     while rest and str(rest[0]) in ("--no-pager", "--no-optional-locks"):
@@ -508,6 +521,15 @@ def _check_git(args: list, ctx: _Ctx) -> None:
         for p in pos:
             if "\n" in p:
                 raise _Reject("git arg")
+    if sub in ("log", "show", "diff"):
+        # committed secrets: `git show HEAD:.env`, `git log -p -- secrets`, `git log -p --all -S API_KEY`
+        for a in after:
+            sa = str(a)
+            if sa.startswith(("-S", "-G", "--pickaxe")):
+                raise _Reject("git pickaxe search")
+        for p in pos:
+            if _secret_pathspec(p.rsplit(":", 1)[-1] if ":" in p else p):
+                raise _Reject("git secret path")
     ctx.kinds.add("read")
 
 
@@ -796,8 +818,40 @@ def _check_sed(args: list, ctx: _Ctx) -> None:
             ctx.safe_paths(f, glob=True)
         ctx.kinds.add("edit")
     else:
+        _check_paths(rest, ctx)
         ctx.kinds.add("read")
+
+
+def _check_paths(files: list, ctx: _Ctx) -> None:
+    """Every word is a file operand: inside the project, no symlink, not a secret (sed -n p FILE)."""
+    from ..egress import is_secret_file
+
+    for a in files:
+        t = str(a)
+        if t == "-" or not t:
+            continue
+        globby = not a.quoted and any(c in t for c in _GLOB_CH)
+        for full in ctx.safe_paths(a, glob=globby):
+            if is_secret_file(full) or _secret_pathspec(os.path.relpath(full, ctx.root)):
+                raise _Reject("secret file")
+_FIND_LEAD = {"-H", "-L", "-P", "-E", "-X", "-d", "-s", "-x"}
+
+
+def _find_split(args: list) -> tuple[list, list]:
+    """(start paths, expression words) for find; leading option letters are skipped, -f is refused."""
+    i = 0
+    while i < len(args) and str(args[i]) in _FIND_LEAD:
+        i += 1
+    if i < len(args) and str(args[i]) in ("-f", "-D", "-O0", "-O1", "-O2", "-O3"):
+        raise _Reject("find option")
+    j = i
+    while j < len(args) and not str(args[j]).startswith(("-", "(", "!")):
+        j += 1
+    return list(args[i:j]), list(args[j:])
+
+
 def _check_find(args: list, ctx: _Ctx) -> None:
+    _find_split(args)
     if any(a in ("-delete", "-exec", "-execdir", "-ok", "-okdir") or a.startswith("-fprint") or a.startswith("-fls")
            for a in args):
         raise _Reject("find action")
@@ -958,6 +1012,20 @@ _CAT = dict(short="AbeEnstTuv", long=("--number", "--number-nonblank", "--show-a
                                       "--show-tabs", "--show-nonprinting"))
 
 
+_INERT_READ = {"cut", "nl", "od", "hexdump", "shasum", "md5", "md5sum", "sha256sum", "paste", "column", "fold", "rev",
+               "expand", "comm", "cmp", "jq", "realpath", "readlink", "sed"}
+_JQ_BAD = re.compile(r"\benv\b|\$ENV|\$__prog|input_filename|\binclude\b|\bimport\b|\binput(?:s)?\b|\$__loc__")
+_JQ_BAD_FLAGS = {"--rawfile", "--slurpfile", "--argfile", "-f", "--from-file", "-L", "--seq", "--stream"}
+
+
+def _check_jq(args: list) -> None:
+    for a in args:
+        t = str(a)
+        if t in _JQ_BAD_FLAGS or t.startswith(("--rawfile", "--slurpfile", "--argfile", "--from-file", "-L")) \
+                or _JQ_BAD.search(t):
+            raise _Reject("jq file or environment access")
+
+
 _READERS = {"cat", "grep", "egrep", "fgrep", "xxd", "rg", "sort", "uniq", "file", "find"}
 _RECURSIVE = {"rg", "find"}
 
@@ -986,18 +1054,29 @@ def _check_read_operands(base: str, args: list, ctx: _Ctx) -> None:
                                           ("r" in str(a)[1:] or "R" in str(a)[1:]) or str(a) in ("--recursive",
                                           "--dereference-recursive") for a in args) and base in ("grep", "egrep", "fgrep")
     stop = False
+    if base == "find":
+        starts, expr = _find_split(args)
+        _check_paths(starts, ctx)
+        for k, e in enumerate(expr):
+            if str(e).startswith(("-newer", "-anewer", "-cnewer", "-samefile")) and k + 1 < len(expr):
+                _check_paths([expr[k + 1]], ctx)
+        if not starts:
+            if _tree_has_secret(ctx.cur):
+                raise _Reject("recursive read over a secret file")
+        for st in starts:
+            for full in ctx.safe_paths(st, glob=not st.quoted and any(c in str(st) for c in _GLOB_CH)):
+                if os.path.isdir(full) and _tree_has_secret(full):
+                    raise _Reject("recursive read over a secret file")
+        return
     for a in args:
         t = str(a)
-        if base == "find" and (stop or t.startswith(("-", "(", "!"))):
-            stop = True  # find: only the leading start paths are paths
-            continue
         if t.startswith("-") or not t:
             continue
         globby = not a.quoted and any(c in t for c in _GLOB_CH)
         if not ("/" in t or t.startswith((".", "~")) or globby or os.path.lexists(os.path.join(ctx.cur, t))):
             continue  # a grep / rg pattern word
         for full in ctx.safe_paths(a, glob=globby):
-            if is_secret_file(full):
+            if is_secret_file(full) or (base in _INERT_READ and _secret_pathspec(os.path.relpath(full, ctx.root))):
                 raise _Reject("secret file")
             if recursive and os.path.isdir(full) and _tree_has_secret(full):
                 raise _Reject("recursive read over a secret file")
@@ -1050,7 +1129,9 @@ def _check_segment(seg: _Seg, ctx: _Ctx, sole: bool) -> None:
         raise _Reject("heredoc")
     if out_files and base not in ("cat", "echo", "printf"):
         raise _Reject("redirect target on this command")
-    if base in _READERS or base in _STRICT:
+    if base in _READERS or base in _STRICT or (base in _INERT_READ and base != "sed"):
+        if base == "jq":
+            _check_jq(args)
         _check_read_operands(base, args, ctx)
     if base in ("cp", "mv"):
         if not sole or hds:

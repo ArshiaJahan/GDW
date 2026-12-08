@@ -105,6 +105,7 @@ class Subagent:
     usage_scope: UsageScope | None = None  # captured when the unit was queued; every attempt and fallback uses it
     run_cap: float | None = None  # a caller's own per-run spend cap (Eval Forge batches), on top of the configured one
     span: "Span | None" = None  # the invoke_agent span of the current job, closed exactly once
+    budget_admitted: bool = False  # passed _wait_for_budget_room: its unspent run cap counts against job_budget_usd
     parent_id: str = ""  # the spawning unit when nested; "" = spawned by the main agent (caps come from the parent, live)
 
     def card(self) -> dict:
@@ -176,6 +177,7 @@ class SubagentManager:
 
         self.pools = {"api": _Pool(lim("claude_codex", 4)), "codex_cli": _Pool(lim("codex_cli", 2))}
         self.subs: dict[str, Subagent] = {}
+        self.budget_poll_s = 0.5  # how often a unit waiting for job-budget room looks again
         self._budget_stopped: set[tuple[str, float]] = set()  # (session, turn start) whose job hit job_budget_usd
 
     # ----------------------------------------------------------- memory / rehydrate
@@ -404,6 +406,7 @@ class SubagentManager:
                 pass
         try:
             async with pool:
+                sub.budget_admitted = False
                 self._check_caps(sub)  # a queued unit meets the task, run and session caps at launch, not just at accept
                 await self._wait_for_budget_room(sub)
                 if sub.want_worktree and sub.worktree is None:
@@ -456,11 +459,20 @@ class SubagentManager:
         self.app.usage.check(sub.session_id, run_id=sub.id, run_cap=self._cap(sub), scope=sub.usage_scope)
         self._enforce_job_budget(sub)
 
+    def _budget_reserve(self, o: Subagent, budget: float) -> float:
+        """What unit `o` may still spend: its unspent run cap, or (no cap configured) the whole job budget, so a unit
+        with no cap of its own runs alone instead of reserving nothing."""
+        cap = self._cap(o)
+        return max(0.0, (cap if cap is not None else budget) - o.usage.cost_usd)
+
     async def _wait_for_budget_room(self, sub: Subagent) -> None:
-        """job_budget_usd counts what running units may still spend, not only what is already recorded: a unit
-        starts only while (spent + every other running unit's unspent run cap) is under the budget, else it waits
-        (still queued) for them to finish. So many units started at once can't overshoot the budget by more than
-        one unit's run cap (red team rt10, suspected race). Raises BudgetExceeded once the budget is reached."""
+        """job_budget_usd counts what admitted units may still spend, not only what is already recorded. A unit is
+        admitted only while (spent + every other admitted, unfinished unit's unspent reservation) is under the budget,
+        else it waits (still queued) for them to finish; admission is recorded at once (no await between the check
+        and the mark), so units woken at the same moment reserve against each other. An admitted unit counts whether
+        it is still queued (starting up) or running. A unit with no run cap reserves the whole budget, so such units
+        start one at a time. Overshoot is at most one unit's run cap (red team rt10, r2-09). Raises BudgetExceeded
+        once the budget is reached."""
         budget = float(self.app.config.delegation.get("job_budget_usd") or 0)
         if not budget:
             return
@@ -470,11 +482,13 @@ class SubagentManager:
             spent = float(self.app.db.one("SELECT COALESCE(SUM(cost_usd),0) c FROM usage_records WHERE session_id=? "
                                           "AND ts>=? AND billing != 'subscription'", [sub.session_id, since])["c"])
             others = [o for o in self.subs.values()
-                      if o.session_id == sub.session_id and o.id != sub.id and o.status == "running"]
-            reserved = sum(max(0.0, (self._cap(o) or 0.0) - o.usage.cost_usd) for o in others)
+                      if o.session_id == sub.session_id and o.id != sub.id
+                      and (o.status == "running" or (o.status == "queued" and getattr(o, "budget_admitted", False)))]
+            reserved = sum(self._budget_reserve(o, budget) for o in others)
             if not others or spent + reserved < budget:
+                sub.budget_admitted = True
                 return
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(self.budget_poll_s)
 
     def _enforce_job_budget(self, sub: Subagent) -> None:
         """job_budget_usd is enforced while units run: once the job's spend (this turn, non-subscription) reaches it,

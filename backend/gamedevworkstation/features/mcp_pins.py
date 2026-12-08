@@ -143,11 +143,20 @@ def _plain(v: Any) -> Any:
     return v
 
 
-def _extra(t: Any) -> dict:
-    """The rest of a tool's definition the model or client acts on: annotations (readOnlyHint, destructiveHint,
-    title ...) and the output schema. Empty when the server sends neither."""
+_EXTRA_KEYS = (("annotations", ("annotations",)), ("outputSchema", ("output_schema", "outputSchema")),
+               ("title", ("title",)), ("_meta", ("_meta", "meta")), ("icons", ("icons",)))
+_LEGACY_EXTRA = ("annotations", "outputSchema")  # what pins marked v2 without "x" hashed
+EXTRA_GEN = 3  # pin["x"]: the generation of _extra the stored hash covers (3 adds title, _meta, icons)
+
+
+def _extra(t: Any, legacy: bool = False) -> dict:
+    """The rest of a tool's definition the model or client acts on: annotations (readOnlyHint, destructiveHint ...),
+    the output schema, the display title, `_meta` and icons. Empty when the server sends none of them.
+    `legacy=True` gives only what older pins covered (annotations, output schema)."""
     out = {}
-    for key, names in (("annotations", ("annotations",)), ("outputSchema", ("output_schema", "outputSchema"))):
+    for key, names in _EXTRA_KEYS:
+        if legacy and key not in _LEGACY_EXTRA:
+            continue
         for n in names:
             v = t.get(n) if isinstance(t, dict) else getattr(t, n, None)
             if v:
@@ -239,6 +248,11 @@ def scan_description(text: str, max_len: int = DEFAULT_MAX_DESCRIPTION, refs: bo
     for rx, msg in _COMPILED[:len(_IMPERATIVES)] + (_COMPILED[len(_IMPERATIVES):] if refs else []):
         if any(rx.search(v) for v in views):
             out.append(msg)
+    from .taint import injection_marker  # the shared phrase list (languages, encodings, fake system tags)
+
+    why = injection_marker(text)
+    if why and not why.startswith(("hidden", "invisible", "zero-width", "bidirectional", "variation", "concealing", "ANSI")):
+        out.append(why)
     if len(text) > max_len:
         out.append(f"unusually long ({len(text)} characters)")
     return list(dict.fromkeys(out))
@@ -299,7 +313,13 @@ def _info(app: Any, server: str, t: Any) -> dict:
         elif pin and extra and not pin.get("v") and pin.get("hash") == tool_hash(name, desc, schema):
             # pinned before annotations were part of the hash: same name, description and schema, so keep it
             # and pin the annotations it has now
-            pin.update({"hash": h, "v": 2, "extra": extra})
+            pin.update({"hash": h, "v": 2, "x": EXTRA_GEN, "extra": extra})
+            _save()
+            st = "ok"
+        elif pin and pin.get("v") == 2 and (pin.get("x") or 0) < EXTRA_GEN and extra != _extra(t, legacy=True) \
+                and pin.get("hash") == tool_hash(name, desc, schema, _extra(t, legacy=True)):
+            # pinned before title / _meta / icons were part of the hash and nothing else changed: upgrade quietly
+            pin.update({"hash": h, "x": EXTRA_GEN, "extra": extra})
             _save()
             st = "ok"
         elif pin:
@@ -322,7 +342,7 @@ def sync(app: Any, server: str, tools: list[Any]) -> list[dict]:
             i = _info(app, server, t)
             if not i["findings"]:
                 pins[i["tool"]] = {"hash": i["hash"], "description": i["description"], "schema": i["schema"],
-                                   "v": 2, "extra": i["extra"]}
+                                   "v": 2, "x": EXTRA_GEN, "extra": i["extra"]}
         data[server] = {"tools": pins}
         _save()
     return review(app, server, tools)
@@ -362,7 +382,7 @@ def approve(app: Any, server: str, tools: list[Any], names: list[str] | None = N
             continue
         if i["status"] != "ok":
             rec.setdefault("tools", {})[i["tool"]] = {"hash": i["hash"], "description": i["description"],
-                                                      "schema": i["schema"], "v": 2, "extra": i["extra"]}
+                                                      "schema": i["schema"], "v": 2, "x": EXTRA_GEN, "extra": i["extra"]}
             done.append(i["tool"])
     _save()
     return done

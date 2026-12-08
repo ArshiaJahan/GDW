@@ -337,3 +337,61 @@ def test_more_raw_delete_spellings_are_refused(env, cmd):
 def test_ordinary_commands_are_not_refused(env, cmd):
     proj, _e, _ = env
     assert trash.pre_tool_reason("Bash", {"command": cmd}, proj, [proj]) is None, cmd
+
+
+def test_hardlinked_file_trash_copy_is_private_and_verified(env):
+    proj, e, _ = env
+    (proj / "precious.txt").write_text("original-secret")
+    os.link(proj / "precious.txt", proj / "precious.hard")
+    r = sh(e, proj, "rm precious.txt")
+    assert r.returncode == 0, r.stderr
+    (proj / "precious.hard").write_text("HACKED")
+    it = items()[0]["id"]
+    d = trash._find_item(it)
+    assert (d / "files" / "precious.txt").read_text() == "original-secret"
+    assert (d / "files" / "precious.txt").stat().st_nlink == 1
+    assert trash._manifest(d)["entries"][0]["sha256"]
+    (proj / "precious.hard").unlink()
+    res = trash.restore(it)
+    assert res["ok"], res
+    assert (proj / "precious.txt").read_text() == "original-secret"
+
+
+def test_hardlinked_file_inside_dir_is_unlinked(env):
+    proj, e, _ = env
+    (proj / "d").mkdir()
+    (proj / "d" / "f").write_text("keep")
+    os.link(proj / "d" / "f", proj / "other")
+    assert sh(e, proj, "rm -r d").returncode == 0
+    (proj / "other").write_text("HACKED")
+    res = trash.restore(items()[0]["id"])
+    assert res["ok"], res
+    assert (proj / "d" / "f").read_text() == "keep"
+
+
+def test_restore_refuses_on_hash_mismatch_and_force_flags(env):
+    proj, e, _ = env
+    (proj / "a.txt").write_text("good")
+    assert sh(e, proj, "rm a.txt").returncode == 0
+    it = items()[0]["id"]
+    f = trash._find_item(it) / "files" / "a.txt"
+    f.write_text("tampered")
+    res = trash.restore(it)
+    assert not res["ok"] and res["mismatches"] == ["a.txt"] and not (proj / "a.txt").exists()
+    res = trash.restore(it, force=True)
+    assert res["ok"] and res["mismatches"] == ["a.txt"]
+    assert (proj / "a.txt").read_text() == "tampered"
+
+
+def test_restore_old_item_without_hashes(env):
+    proj, e, _ = env
+    (proj / "o.txt").write_text("old")
+    assert sh(e, proj, "rm o.txt").returncode == 0
+    d = trash._find_item(items()[0]["id"])
+    man = trash._manifest(d)
+    for en in man["entries"]:
+        en.pop("sha256", None)
+        en.pop("files", None)
+    (d / "manifest.json").write_text(json.dumps(man))
+    res = trash.restore(man["id"])
+    assert res["ok"] and (proj / "o.txt").read_text() == "old"

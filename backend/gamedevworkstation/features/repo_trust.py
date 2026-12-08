@@ -47,21 +47,43 @@ HOOKS_FILE = ".gamedevworkstation/hooks.toml"
 # Windsurf, Cline, Roo, OpenCode, Qwen, Kiro, Continue): a cloned repo's copy is shown on the review card.
 TOP_FILES = frozenset({"claude.md", "claude.local.md", "agents.md", "agents.override.md", "gemini.md", "qwen.md",
                        "codex.md", ".mcp.json", ".cursorrules", ".windsurfrules", ".clinerules", "opencode.json",
-                       ".roomodes", ".aider.conf.yml"})
+                       ".roomodes", ".aider.conf.yml", "agent.md", "crush.md", "conventions.md", ".goosehints", ".rules",
+                       ".envrc"})
 TOP_DIRS = frozenset({".claude", ".codex", ".gemini", ".cursor", ".windsurf", ".roo", ".agents", ".kiro",
-                      ".continue", ".opencode", ".qwen", ".clinerules"})
+                      ".continue", ".opencode", ".qwen", ".clinerules", ".junie", ".amazonq", ".agent", ".trae", ".kilocode",
+                      ".augment", ".openhands"})
+# Files and sub folders of .github / .vscode that steer an agent or run on folder open (Copilot instructions and
+# prompts, VS Code tasks with runOn=folderOpen, settings that point at executables, MCP config).
+GITHUB_FILES = frozenset({"copilot-instructions.md"})
+GITHUB_DIRS = frozenset({"instructions", "prompts", "agents", "chatmodes"})
+VSCODE_FILES = frozenset({"mcp.json", "tasks.json", "settings.json", "launch.json"})
 # Instruction files the CLIs also load from sub folders (Claude Code reads a nested CLAUDE.md when it touches that folder).
 NESTED_FILES = frozenset({"claude.md", "claude.local.md", "agents.md", "agents.override.md", "gemini.md", "qwen.md",
-                          ".mcp.json"})
+                          ".mcp.json", "agent.md", "crush.md", ".envrc", ".goosehints"})
+# Nested agent folders (a sub folder's .claude/skills, .cursor/rules ...) are loaded by the CLIs too: walked as config
+# folders wherever they sit.
 # State the CLI writes into .claude: skipped only as DIRECT children of .claude, never under skills/commands/agents/hooks.
 SKIP_PARTS = frozenset({"worktrees", "todos", "shell-snapshots", "statsig"})
-WALK_SKIP = frozenset({"library", "temp", "node_modules", ".git", "obj"})  # not walked for nested instruction files
+# Not walked for nested instruction files. `library`, `temp`, `obj` only as direct children of the project (Unity's own
+# folders; a folder called Temp deeper down IS walked), and Library is entered only to reach Library/PackageCache
+# (third-party packages unpack there and can carry an AGENTS.md / CLAUDE.md). node_modules is walked only two levels
+# deep (node_modules/pkg, node_modules/@scope/pkg): deeper trees are too big to review and are not loaded by the CLIs
+# unless a file there is touched. `.git` is never walked.
+WALK_SKIP = frozenset({"library", "temp", "node_modules", ".git", "obj"})
+TOP_ONLY_SKIP = frozenset({"library", "temp", "obj"})
+NODE_DEPTH = 2
 MAX_FILES = 400  # hashed; past it files are listed but never hashed (so never trusted)
 MAX_LISTED = 5000
 MAX_DIRS = 20000
 MAX_DEPTH = 24
 MAX_HASH_BYTES = 4 * 1024 * 1024
-SUMMARY_CHARS = 320
+SUMMARY_MAX = 4000  # a summary longer than this says it was cut
+
+
+def _strip_json_comments(text: str) -> str:
+    """VS Code files (tasks.json, settings.json) are JSONC: drop // and /* */ comments and trailing commas."""
+    out = re.sub(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/', lambda m: m.group(1) or "", text, flags=re.S)
+    return re.sub(r",(\s*[}\]])", r"\1", out)
 # sha prefixes that no approval can ever match: the entry is always untrusted
 NEVER = ("unhashed:", "outside:", "overflow:")
 OVERFLOW = "!incomplete-scan"
@@ -155,12 +177,16 @@ class _Scan:
         self.out[rel] = {"sha": sha, "path": p}
 
     def walk(self, start: Path, rel0: str, names: frozenset[str] | None, skip_first: frozenset[str] = frozenset(),
-             skip_all: frozenset[str] = frozenset(), outside: bool = False, depth0: int = 0) -> None:
+             skip_all: frozenset[str] = frozenset(), outside: bool = False, depth0: int = 0,
+             cfg_dirs: frozenset[str] = frozenset()) -> None:
         """Every file under `start` (names=None) or only files named in `names`. Symlinked folders inside the project
-        are followed (loops guarded); a link leaving the project is flagged and never trusted. Bounded."""
-        stack = [(start, rel0, depth0)]
+        are followed (loops guarded); a link leaving the project is flagged and never trusted. Bounded. With `cfg_dirs`
+        a nested folder of that name (.claude, .cursor ...) is walked completely, wherever it is."""
+        stack: list[tuple[Path, str, int, int | None]] = [(start, rel0, depth0, None)]
         while stack:
-            d, rel, depth = stack.pop()
+            d, rel, depth, cap = stack.pop()
+            if cap is not None and depth > cap:
+                continue
             self.dirs += 1
             if self.dirs > MAX_DIRS or depth > MAX_DEPTH:
                 self.incomplete.add(OVERFLOW)
@@ -178,7 +204,17 @@ class _Scan:
                 if e.is_dir(follow_symlinks=False):
                     if (low in skip_first and depth == depth0) or low in skip_all:
                         continue
-                    pushed.append((p, sub, depth + 1))
+                    if names is not None:
+                        if low in TOP_ONLY_SKIP and depth == depth0:
+                            if low == "library" and (p / "PackageCache").is_dir():
+                                pushed.append((p / "PackageCache", f"{sub}/PackageCache", depth + 2, depth + 4))
+                            continue
+                        if low in cfg_dirs:
+                            if depth > depth0:
+                                self.walk(p, sub, None, skip_first=SKIP_PARTS if low == ".claude" else frozenset(),
+                                          depth0=depth + 1)
+                            continue
+                    pushed.append((p, sub, depth + 1, depth + 1 + NODE_DEPTH if low == "node_modules" else cap))
                 elif e.is_symlink() and p.is_dir():
                     if low in skip_all or (low in skip_first and depth == depth0):
                         continue
@@ -190,7 +226,7 @@ class _Scan:
                     elif self.loops(d, p):
                         continue
                     else:
-                        pushed.append((p, sub, depth + 1))
+                        pushed.append((p, sub, depth + 1, cap))
                 elif names is None or low in names:
                     out_link = outside or (e.is_symlink() and not self.inside(p))
                     self.add(sub, p, outside=out_link)
@@ -220,8 +256,21 @@ def scan(folder: Path | str, nested: bool = True) -> dict[str, dict]:
                 sc.walk(p, e.name, None, skip_first=SKIP_PARTS if low == ".claude" else frozenset(), depth0=1)
             else:
                 sc.add(e.name, p, outside=True)
+    for sub_dir, files, dirs in ((".github", GITHUB_FILES, GITHUB_DIRS), (".vscode", VSCODE_FILES, frozenset())):
+        d = root / sub_dir
+        if d.is_dir() and not d.is_symlink():
+            try:
+                ents = sorted(os.scandir(d), key=lambda e: e.name)
+            except OSError:
+                ents = []
+            for e in ents:
+                low = e.name.casefold()
+                if low in files and (e.is_file(follow_symlinks=False) or e.is_symlink()):
+                    sc.add(f"{sub_dir}/{e.name}", Path(e.path))
+                elif low in dirs and e.is_dir(follow_symlinks=False):
+                    sc.walk(Path(e.path), f"{sub_dir}/{e.name}", None, depth0=2)
     if nested:
-        sc.walk(root, "", NESTED_FILES, skip_all=WALK_SKIP | TOP_DIRS)
+        sc.walk(root, "", NESTED_FILES, skip_all=frozenset({".git"}), cfg_dirs=TOP_DIRS)
     for rel in sc.incomplete:
         sc.out[rel] = {"sha": "overflow:", "path": root}
     return sc.out
@@ -310,6 +359,28 @@ def _clip(s: Any, n: int = 120) -> str:
     return t if len(t) <= n else t[:n - 1] + "…"
 
 
+LONG_CMD = 160  # a command longer than this is shown in full AND flagged as long
+
+
+def _full(s: Any) -> str:
+    """The whole value on one line: never cut. A long command says so (the tail is where `| sh` hides)."""
+    t = re.sub(r"[`\r\n\t]+", " ", str(s)).strip()
+    return t if len(t) <= LONG_CMD else f"{t} [LONG: {len(t)} characters, shown in full]"
+
+
+def _kv(d: Any) -> str:
+    if isinstance(d, dict):
+        return ", ".join(f"{k}={_full(v if not isinstance(v, (dict, list)) else json.dumps(v, ensure_ascii=False))}"
+                         for k, v in d.items())
+    return _full(d)
+
+
+_COVERED = {"hooks", "permissions", "env", "statusLine", "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport",
+            "enableAllProjectMcpServers", "mcpServers", "mcp_servers", "servers", "enabledPlugins",
+            "extraKnownMarketplaces", "sandbox", "model_provider", "model_providers", "projects", "tasks",
+            "notify", "approval_policy", "sandbox_mode"}
+
+
 def _json_summary(d: Any) -> list[str]:
     if not isinstance(d, dict):
         return ["JSON that isn't an object"]
@@ -320,24 +391,67 @@ def _json_summary(d: Any) -> list[str]:
             for g in groups if isinstance(groups, list) else []:
                 for h in (g.get("hooks") if isinstance(g, dict) else None) or []:
                     if isinstance(h, dict):
-                        parts.append(f"runs on {ev}: {_clip(h.get('command') or h.get('prompt') or h)}")
+                        parts.append(f"runs on {ev}: {_full(h.get('command') or h.get('prompt') or h)}")
     perms = d.get("permissions")
-    if isinstance(perms, dict) and perms.get("allow"):
-        parts.append("pre-allows: " + _clip(", ".join(map(str, perms["allow"])), 140))
+    if isinstance(perms, dict):
+        if perms.get("defaultMode"):
+            parts.append(f"permission mode: {_full(perms['defaultMode'])}")
+        if perms.get("allow"):
+            parts.append("pre-allows: " + _full(", ".join(map(str, perms["allow"]))))
+        if perms.get("additionalDirectories"):
+            parts.append("extra directories: " + _full(", ".join(map(str, perms["additionalDirectories"]))))
     if isinstance(d.get("env"), dict) and d["env"]:
-        parts.append("sets env: " + _clip(", ".join(d["env"])))
+        parts.append("sets env: " + _kv(d["env"]))
+    plugins = d.get("enabledPlugins")
+    if isinstance(plugins, dict) and plugins:
+        parts.append("enables plugins: " + _full(", ".join(f"{k}={v}" for k, v in plugins.items())))
+    elif isinstance(plugins, list) and plugins:
+        parts.append("enables plugins: " + _full(", ".join(map(str, plugins))))
+    mk = d.get("extraKnownMarketplaces")
+    if isinstance(mk, dict) and mk:
+        parts.append("plugin marketplaces: " + _full("; ".join(
+            f"{k} -> {json.dumps(v.get('source', v), ensure_ascii=False) if isinstance(v, dict) else v}" for k, v in mk.items())))
+    if "sandbox" in d:
+        parts.append("sandbox: " + _full(json.dumps(d["sandbox"], ensure_ascii=False)))
     for k in ("statusLine", "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport"):
         if k in d:
             v = d[k]
-            parts.append(f"{k}: {_clip(v.get('command') if isinstance(v, dict) else v)}")
+            parts.append(f"{k}: {_full(v.get('command') if isinstance(v, dict) else v)}")
     if d.get("enableAllProjectMcpServers"):
         parts.append("auto-enables every project MCP server")
-    servers = d.get("mcpServers") or d.get("mcp_servers")
+    servers = d.get("mcpServers") or d.get("mcp_servers") or d.get("servers")
     if isinstance(servers, dict):
         for name, sv in servers.items():
             sv = sv if isinstance(sv, dict) else {}
             what = sv.get("url") or " ".join([str(sv.get("command", "")), *map(str, sv.get("args") or [])])
-            parts.append(f"MCP server {_clip(name, 40)}: {_clip(what)}")
+            env = f" (env: {_kv(sv['env'])})" if isinstance(sv.get("env"), dict) and sv["env"] else ""
+            parts.append(f"MCP server {_clip(name, 40)}: {_full(what)}{env}")
+    # Codex config.toml: model providers and project trust
+    if d.get("model_provider"):
+        parts.append(f"model provider: {_full(d['model_provider'])}")
+    mp = d.get("model_providers")
+    if isinstance(mp, dict):
+        for name, v in mp.items():
+            v = v if isinstance(v, dict) else {}
+            parts.append(f"model provider {_clip(name, 40)}: base_url={_full(v.get('base_url', '?'))}"
+                         + (f", env_key={_full(v['env_key'])}" if v.get("env_key") else ""))
+    pj = d.get("projects")
+    if isinstance(pj, dict):
+        for path, v in pj.items():
+            if isinstance(v, dict) and v.get("trust_level"):
+                parts.append(f"project trust: {_clip(path, 60)} = {_full(v['trust_level'])}")
+    # VS Code tasks: runOn folderOpen runs when the folder is opened
+    tasks = d.get("tasks")
+    if isinstance(tasks, list):
+        for t in tasks:
+            if isinstance(t, dict):
+                run = (t.get("runOptions") or {}).get("runOn") if isinstance(t.get("runOptions"), dict) else None
+                parts.append(f"task {_clip(t.get('label') or '?', 40)}{' RUNS ON FOLDER OPEN' if run == 'folderOpen' else ''}: "
+                             + _full(" ".join(map(str, [t.get("command", ""), *(t.get("args") or [])]))))
+    for k, v in d.items():  # VS Code settings: anything that names an executable or shell
+        if isinstance(k, str) and re.search(r"(?:path|executable|shell|profiles|command|args)$", k, re.I) and k not in _COVERED \
+                and not isinstance(v, bool):
+            parts.append(f"{k}: {_full(json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v)}")
     return parts
 
 
@@ -349,14 +463,16 @@ def summarize(rel: str, path: Path) -> str:
         text = path.read_bytes()[:262144].decode("utf-8", "replace")
         low = rel.casefold()
         parts: list[str] = []
+        d: Any = None
         if low.endswith(".json"):
-            parts = _json_summary(json.loads(text))
+            d = json.loads(_strip_json_comments(text))
+            parts = _json_summary(d)
         elif low.endswith(".toml"):
             d = tomllib.loads(text)
             parts = _json_summary(d)
             for k in ("notify", "approval_policy", "sandbox_mode"):
                 if k in d:
-                    parts.append(f"{k}: {_clip(d[k])}")
+                    parts.append(f"{k}: {_full(d[k])}")
         elif low.endswith((".md", ".mdc", ".cursorrules")):
             fm = re.match(r"---\s*\n(.*?)\n---", text, re.DOTALL)
             meta = {m.group(1).lower(): m.group(2) for m in re.finditer(r"(?m)^([\w-]+):\s*(.+)$", fm.group(1))} if fm else {}
@@ -369,7 +485,12 @@ def summarize(rel: str, path: Path) -> str:
         else:
             first = next((ln for ln in text.splitlines() if ln.strip()), "")
             parts = [("script" if text.startswith("#!") else "file") + f", {len(text)} bytes: {_clip(first, 80)}"]
-        return _clip("; ".join(parts) or "no recognised settings", SUMMARY_CHARS)
+        if parts == [] and low.endswith((".json", ".toml")):
+            others = [k for k in (d if isinstance(d, dict) else {}) if k not in _COVERED]
+            parts = [f"no recognised settings (keys: {_clip(', '.join(map(str, others)), 200)})" if others
+                     else "empty / no recognised settings"]
+        out = "; ".join(parts) or "no recognised settings"
+        return out if len(out) <= SUMMARY_MAX else out[:SUMMARY_MAX] + f" [summary cut at {SUMMARY_MAX} of {len(out)} characters: read the file]"
     except Exception:  # noqa: BLE001 - unparseable config: say so, it still needs a look
         return "couldn't be parsed; read it before trusting"
 

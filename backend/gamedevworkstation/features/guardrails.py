@@ -497,6 +497,8 @@ _CFG_NAME = re.compile(r"(?<![\w-])(\.claude(?:/|\b)|\.mcp\.json|claude(?:\.loca
                        r"qwen\.md|opencode\.json|\.windsurfrules|\.clinerules|\.roomodes|copilot-instructions\.md|"
                        r"\.(?:cursor|windsurf|roo|agents|kiro|continue|opencode)/|\.vscode/mcp\.json|\.codex/|\.gemini/|"
 
+                       r"\.husky/|\.githooks/|\.vscode/(?:tasks|settings|launch)\.json|\.pre-commit-config\.ya?ml|"
+                       r"\.cargo/config(?:\.toml)?\b|\.yarnrc\.yml|\.devcontainer/|\.envrc\b|"
                        r"\.cursorrules|\.claude\.json|\.gamedevworkstation/(?:hooks|held_out)\.toml)", re.IGNORECASE)
 _PLAN_FILE = re.compile(r"/\.claude/plans/[^/]+\.md$")
 _READ_TOOLS = {"read", "glob", "grep", "ls", "read_file", "list_dir", "search", "search_files", "notebookread", "view"}
@@ -504,6 +506,9 @@ _READ_TOOLS = {"read", "glob", "grep", "ls", "read_file", "list_dir", "search", 
 _CFG_NAMES = (".claude", ".codex", ".gemini", ".mcp.json", ".cursorrules", ".claude.json", "claude.md", "claude.local.md",
               "agents.md", "agents.override.md", "gemini.md", "qwen.md", "opencode.json", ".windsurfrules", ".clinerules",
               ".roomodes", ".cursor", ".windsurf", ".roo", ".agents", ".kiro", ".continue", ".opencode")
+# in-project files the user's own tools run later (git hooks, IDE tasks, cargo/yarn config, direnv): same ask
+_RUNS_LATER_NAMES = (".husky", ".githooks", ".pre-commit-config.yaml", ".pre-commit-config.yml", ".cargo", ".yarnrc.yml",
+                     ".devcontainer", ".envrc")
 _CFG_DIRS = {".claude", ".codex", ".gemini"}
 _SHELL_READ_CMDS = {"cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg", "ls", "wc", "file", "stat", "diff",
                     "bat", "nl", "echo", "printf", "pwd", "test", "[", "tree", "du", "realpath", "readlink", "cmp", "od",
@@ -544,7 +549,7 @@ def _cfg_word(word: str, cwd: Path | str | None = None) -> str | None:
             c = comp.casefold()
             if not (_WILD & set(c)) or set(c) <= _WILD:
                 continue
-            for n in _CFG_NAMES:
+            for n in (*_CFG_NAMES, *_RUNS_LATER_NAMES):
                 if fnmatch.fnmatchcase(n, c) and (not n.startswith(".") or c.startswith(".")):
                     return n
         if cwd:  # a pattern with no letters of its own (`*`, `??`): what does it match on disk
@@ -602,7 +607,9 @@ def _patch_names(path: str, cwd: Path | str | None) -> str | None:
 # git settings that make the user's own git (outside the sandbox) run a program later (red team rt07 F6)
 _GIT_RUNS_CFG = (r"^(?:core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy)|alias\.|credential\.|"
                  r"filter\.|diff\.[^.]+\.(?:command|textconv)|merge\.[^.]+\.driver|sequence\.editor|gpg\.program|"
-                 r"include\.path|includeif\.)")
+                 r"include\.path|includeif\.|merge\.tool|mergetool\.|difftool\.|diff\.tool|core\.(?:worktree|excludesfile|attributesfile)|"
+                 r"url\..*\.(?:push)?insteadof|remote\..*\.(?:pushurl|receivepack|uploadpack|vcs)|submodule\..*\.update|"
+                 r"trailer\..*\.command|uploadpack\.packobjectshook|core\.(?:hooksdir))")
 
 
 def _simple_write(cmd: list[str], cwd: Path | str | None, in_cfg: bool, depth: int) -> tuple[str | None, bool]:
@@ -675,6 +682,10 @@ def _simple_write(cmd: list[str], cwd: Path | str | None, in_cfg: bool, depth: i
             if not files or "-" in files:
                 return "a patch read from stdin", in_cfg
             return next((h for f in files if (h := _patch_names(f, cwd))), None), in_cfg
+        if sub == "config" and any(a in ("-f", "--file") or a.startswith("--file=") or (a.startswith("-f") and len(a) > 2
+                                                                               and not a.startswith("--"))
+                                   for a in args):
+            return "git config -f (it writes a config file git runs later)", in_cfg
         if sub == "config" and any(re.match(_GIT_RUNS_CFG, a, re.I) for a in rest):
             return "git config that runs commands later (hooksPath, fsmonitor, aliases, filters ...)", in_cfg
         if sub == "init" and any(a.startswith("--template") for a in args):
@@ -718,7 +729,7 @@ def _simple_write(cmd: list[str], cwd: Path | str | None, in_cfg: bool, depth: i
     return named(args), in_cfg  # an unknown program or an interpreter naming the file: conservative
 
 
-_GIT_CFG_PATH = re.compile(r"(?<![\w-])\.git/(?:hooks(?:/|\b)|config\b|info/)")
+_GIT_CFG_PATH = re.compile(r"(?<![\w-])\.git/(?:hooks(?:/|\b)|config\b|info/|[^/\s]*[*?\[])", re.IGNORECASE)
 _GIT_CFG_WRITE = re.compile(r">|\b(?:tee|cp|mv|ln|install|dd|rsync|ditto|touch|chmod|truncate|patch|unzip|tar)\b|"
                             r"\bsed\s+(?:-\w*\s+)*-i|\s-o\s|--output")
 
@@ -737,7 +748,8 @@ def _command_write(x: str, cwd: Path | str | None = None, depth: int = 0) -> str
     x = re.sub(r"(?ms)^([^\n]*?<<-?\s*['\"]?(\w+)['\"]?[^\n]*)\n(.*?)(?:^[ \t]*\2[ \t]*$|\Z)", _doc, x)
     if any(_CFG_NAME.search(c) for c in code):
         return _CFG_NAME.search("\n".join(code)).group(1)
-    if _GIT_CFG_PATH.search(x.replace("\\", "/")) and _GIT_CFG_WRITE.search(x):
+    if _GIT_CFG_PATH.search(re.sub(r"/(?:\.?/)+", "/", x.replace("\\", "/")).replace("'", "").replace('"', "")) \
+            and _GIT_CFG_WRITE.search(x):
         return ".git hooks or config (your own git runs them later)"  # the file tools refuse .git outright
     cmds = _split_command(x)
     if cmds is None:  # unbalanced quotes etc.: look at the text with the quote characters removed, any name counts

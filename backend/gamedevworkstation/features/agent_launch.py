@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..config import data_dir
+from ..config import data_dir, logs_dir
 
 log = logging.getLogger(__name__)
 
@@ -190,6 +190,7 @@ def prepare(app: Any, sid: str | None, cwd: Path | str, *, providers: tuple[str,
         deny_data = [str(data_dir() / n) for n in DATA_PRIVATE]
         # ... and the default data folders (this app's and the old name's) when GDW_HOME points elsewhere.
         deny_data += [str(d) for d in _default_data_dirs() if os.path.realpath(d) != os.path.realpath(data_dir())]
+        deny_data += [str(d) for d in {logs_dir(), Path.home() / "Library" / "Logs" / "GameDevWorkstation"}]
         port = getattr(proxy, "port", None) if (proxy is not None and scfg.get("network_proxy", False)) else None
         if scfg.get("network_proxy", False) and not port:
             raise LaunchRefused("The sandbox's network option needs the egress proxy, which isn't running. "
@@ -212,6 +213,9 @@ def prepare(app: Any, sid: str | None, cwd: Path | str, *, providers: tuple[str,
                 k.mkdir(parents=True, exist_ok=True)
             own_cc = dd / "claude_code" / (sid or "_")
             own_cc.mkdir(parents=True, exist_ok=True)
+            # The session's own temp folder: the Mac-wide one is shared with every app (and their sockets).
+            own_tmp = own_cc / "tmp"
+            own_tmp.mkdir(parents=True, exist_ok=True)
             # Other sessions' folders (MCP bearer tokens, worktrees, deleted files) stay unreadable.
             cache.mkdir(parents=True, exist_ok=True)
             hide = [(dd / "claude_code", [own_cc]), (dd / "trash", keep_trash), (dd / "agent-cache", [cache])]
@@ -223,6 +227,7 @@ def prepare(app: Any, sid: str | None, cwd: Path | str, *, providers: tuple[str,
             git_dirs = [Path(r) / ".git" for r in roots if (Path(r) / ".git").is_dir()]
             deny_w = [dd / "shims", dd / "trash" / "sessions", *[g / "hooks" for g in git_dirs]]
             deny_wl = [g / n for g in git_dirs for n in ("config", "config.worktree")]
+            # (submodules and worktrees: git_roots below matches them by pattern)
             local_ports = [int(x) for x in scfg.get("local_ports") or [] if str(x).isdigit()]
             if getattr(app, "listen_port", None):
                 local_ports.append(int(app.listen_port))  # GDW's own MCP server (Claude Code's gdw tools)
@@ -230,10 +235,12 @@ def prepare(app: Any, sid: str | None, cwd: Path | str, *, providers: tuple[str,
                                          deny_read_except=hide, project_writable=not read_only,
                                          deny_write=deny_w, deny_write_literal=deny_wl, trash_root=dd / "trash",
                                          loopback_ports=local_ports, hide_home=bool(scfg.get("hide_home", False)),
-                                         home_keep=[str(x) for x in scfg.get("hide_home_keep") or []])
+                                         home_keep=[str(x) for x in scfg.get("hide_home_keep") or []],
+                                         git_roots=roots, tmpdir=own_tmp)
             lc.profile = sandbox.write_profile(data_dir() / "sandbox", text)
             lc.limits = sandbox.limits(scfg)
             lc.env_add.update(cache_env(cache))
+            lc.env_add["TMPDIR"] = str(own_tmp) + "/"
             lc.tool_config_snap = snapshot_claude_json()
         except Exception as e:  # noqa: BLE001
             raise LaunchRefused(f"Couldn't build the agent sandbox: {e}") from e

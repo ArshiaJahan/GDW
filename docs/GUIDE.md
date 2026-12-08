@@ -1304,7 +1304,8 @@ With `[sandbox] enabled = true`, every agent process runs inside one macOS sandb
 Codex subagents and the built-in agent's commands. Agents can write only to the project, its worktrees, GDW's scratch
 folders, temp folders and their own tool folders. They can't read `~/.ssh`, `~/.aws`, GPG and `gh` credentials,
 keychains, browser profiles, Mail, Messages, shell and REPL history (`~/.zsh_history` and the like), git, cloud and
-1Password CLI credentials, your other projects or GDW's own data (settings, database, logs, decoys).
+1Password CLI credentials, your other projects or GDW's own data (settings, database, logs, decoys). GDW's log
+folder is hidden too.
 Agents can't write files that make something run later outside the sandbox: Claude Code and Codex settings, hooks,
 agents, commands and global instructions. They also can't start programs through launchd, AppleScript, `open`, cron,
 `ssh` or Docker. Unity and ComfyUI still run.
@@ -1320,21 +1321,26 @@ proxy below.
 - **Fails closed:** if the sandbox is on but can't start, the agent doesn't start.
 - **GDW's own files stay out of reach:** agents can add to the trash (that's how their `rm` works) but can't
   change, empty or remove what's already in it, or its settings. They can't change the trash shims or the zsh
-  wrappers either. In the project, `.git/hooks` and `.git/config` are read-only, so a planted hook or
-  `core.fsmonitor` can't run later in your own git. Commits, branches and the rest of git work as usual;
+  wrappers either. In the project, `.git/hooks`, `.git/info` and `.git/config` are read-only, and so are those
+  of every submodule and worktree (`.git/modules/...`, `.git/worktrees/...`). A planted hook or `core.fsmonitor`
+  can't run later in your own git. Commits, branches and the rest of git work as usual;
   `git push -u` and `git config` in the project need the sandbox off.
 - **`~/.claude.json`:** Claude Code needs to write it all the time, so it stays writable. After every sandboxed
   run, GDW puts back any change to its MCP servers, allowed tools, trust and hook settings, so a planted MCP server
   can't run later in your own `claude`. A change you make yourself in that window is reverted too, and logged.
 - **Restores:** a trash item is only put back through folders that really belong to it. A symlink planted in the
-  trash can't make GDW (which runs outside the sandbox) move a file from somewhere else.
+  trash can't make GDW (which runs outside the sandbox) move a file from somewhere else. A deleted file that has
+  other hard links is copied into the trash, so it can't be changed afterwards through those links. Each file's hash
+  is recorded, and a restore refuses an item whose files changed since.
 - **Local network, with `network_proxy`:** agents may connect directly only to the proxy and GDW's own port.
   Every other local port goes through the proxy and asks like an outside host, or add it to
   `[sandbox] local_ports` (for example a dev server your agent tests against). Unix sockets work only inside the
-  project, temp and tool folders, so your ssh and gpg agents and other daemons are out of reach. The
+  project, the session's own temp folder and tool folders. Your ssh and gpg agents, other daemons and other apps'
+  sockets in the Mac-wide `/tmp` are out of reach. Agents get their own `TMPDIR`. The
   `SSH_AUTH_SOCK` and GPG agent variables are removed from sandboxed agents.
 - **Kill switch:** a process that removes GDW's session marker and detaches is still found. macOS records which
-  app is responsible for every process, so detached processes GDW's app started are stopped too.
+  app is responsible for every process, so detached processes GDW's app started are stopped too. A session's Stop
+  also catches its detached processes that moved out of the project folder.
 - **Codex:** macOS can't start a sandbox inside another one, so under GDW's sandbox Codex runs with its own sandbox
   off and GDW's confines it instead. In Plan the project is read-only, just as Codex's `read-only` would make it.
 - **Reading the rest of your Mac:** by default the sandbox hides only what's listed above. Any other folder,
@@ -1353,7 +1359,9 @@ proxy below.
 - **Package caches:** agents' npm, pip, uv, yarn, Go, Bun, Deno, Homebrew and Poetry caches go to a separate folder
   for each project in GDW's data folder. `~/.npm` and `~/.cache` are read-only for agents, and so are
   `~/Library/Caches/pip` and the other package-manager caches there. So an agent can't plant a package your own
-  `npx` or `pip` would run later. The first install in a project downloads again.
+  `npx` or `pip` would run later. The first install in a project downloads again. The rest of `~/Library/Caches`
+  is read-only too, apart from Claude Code's, Codex's, Unity's and Python's own caches. Other apps' update staging
+  folders (`*.ShipIt`) and plugin caches can't be changed.
 - **Other programs:** agents can't list other programs' open files and ports (`lsof`, even a copy of it) or the Mac's
   socket table (`netstat`), so they can't find GDW's port or other apps' servers.
 - **Resource limits:** each agent process can have at most 10,240 open files and one file of at most 8 GB. It can
@@ -1367,6 +1375,9 @@ log.
 - **Limits:**
   - Windows isn't sandboxed yet.
   - `~/.claude.json` stays writable (Claude Code rewrites it all the time); see above for what GDW puts back.
+  - `~/.claude/shell-snapshots` and `~/.claude/projects` stay writable because Claude Code writes a snapshot and a
+    transcript for every session. An agent could plant a snapshot there that a later `claude --resume` of an edited
+    transcript would load.
   - `ps` and other setuid programs don't run inside a macOS sandbox. `pgrep` still lists running programs and
     their command lines (red team round 2). On some Macs a copy of `lsof` (not the system one) can still list
     ports.

@@ -177,6 +177,15 @@ def _split(args: list[str], value_opts: set[str]) -> tuple[list[str], dict[str, 
     return pos, opts
 
 
+def _from_verb(pos: list[str], verbs: Any, window: int = 4) -> list[str]:
+    """Positionals starting at the subcommand: options before it (global options with values we don't know)
+    must not hide `install` (`pip --foo bar install x`)."""
+    for k, p in enumerate(pos[:window]):
+        if p in verbs:
+            return pos[k:]
+    return pos
+
+
 def _opt(opts: dict[str, list[str]], *names: str) -> list[str]:
     return [v for n in names for v in opts.get(n, [])]
 
@@ -244,7 +253,9 @@ _PIP_V = {"-r", "--requirement", "-c", "--constraint", "-e", "--editable", "-i",
           "--client-cert", "--use-feature", "--keyring-provider", "--index", "--default-index", "--group", "--extra",
           "--optional", "--project", "--directory", "--package", "--branch", "--tag", "--rev", "--git", "--marker",
           "--resolution", "--python-platform", "--constraints", "--requirements", "-p", "--with", "--with-requirements",
-          "--source", "--from", "-G", "-E", "--extras", "--indexes"}
+          "--source", "--from", "-G", "-E", "--extras", "--indexes", "--config-file", "--config", "--index-strategy",
+          "--link-mode", "--cache", "--native-tls", "--keyring", "--no-cache-dir-x", "--isolated-x", "--editable-x",
+          "--spec", "--pip-args", "--python-preference", "--color", "--allow-insecure-host", "--exclude-newer"}
 _INDEX_OPTS = ("-i", "--index-url", "--extra-index-url", "--index", "--default-index", "-f", "--find-links")
 
 
@@ -292,7 +303,8 @@ def parse_requirements(text: str, index: str = "", base: str | None = None, dept
 
 def _pip(args: list[str], cwd: str | None) -> list[Dep]:
     pos, opts = _split(args, _PIP_V)
-    if not pos or pos[0] not in ("install", "add"):
+    pos = _from_verb(pos, ("install", "add", "download", "wheel"))
+    if not pos or pos[0] not in ("install", "add", "download", "wheel"):
         return []
     index = (_opt(opts, *_INDEX_OPTS) or [""])[0]
     out: list[Dep] = []
@@ -354,8 +366,12 @@ def _inline_script_deps(text: str, index: str) -> list[Dep]:
 
 def _uv(args: list[str], cwd: str | None, prog: str) -> list[Dep]:
     pos, opts = _split(args, _PIP_V)
+    if prog == "uv":
+        pos = _from_verb(pos, ("run", "pip", "add", "tool", "sync", "lock"))
     out: list[Dep] = []
     index = (_opt(opts, *_INDEX_OPTS) or [""])[0]
+    out += [d for e in _opt(opts, "-e", "--editable", "--with-editable")
+            for d in [(_local("pypi", e) if _is_local(e) else _pep508(e))] if d]
     if prog == "uv" and pos[:1] == ["run"] or _opt(opts, "--script"):
         scripts = _opt(opts, "--script") or [a for a in pos[1:2] if a.lower().endswith(".py")]
         for sc in scripts:
@@ -386,10 +402,17 @@ def _uv(args: list[str], cwd: str | None, prog: str) -> list[Dep]:
 
 
 def _poetry(args: list[str], cwd: str | None) -> list[Dep]:
-    pos, _ = _split(args, _PIP_V)
+    pos, opts = _split(args, _PIP_V)
+    pos = _from_verb(pos, ("add", "self"))
+    if pos[:2] == ["self", "add"]:
+        return [Dep("pypi", s, source="unverified", origin=s) for s in pos[2:]] or \
+            [Dep("pypi", "self add", source="unverified", origin="self add")]
     if not pos or pos[0] != "add":
         return []
     out: list[Dep] = []
+    for e in _opt(opts, "-e", "--editable", "--path"):
+        d = _local("pypi", e) if _is_local(e) else _pep508(e)
+        out.append(d or Dep("pypi", e, source="local-archive", origin=e))
     for s in pos[1:]:
         m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)@(?!\s*(?:git\+|https?:|file:))", s)  # poetry's name@^1.2
         d = Dep("pypi", m.group(1), s[m.end():]) if m else _pep508(s)
@@ -400,9 +423,14 @@ def _poetry(args: list[str], cwd: str | None) -> list[Dep]:
 
 def _pipx(args: list[str], cwd: str | None) -> list[Dep]:
     pos, opts = _split(args, _PIP_V)
-    if not pos or pos[0] not in ("install", "run", "inject", "install-all"):
+    pos = _from_verb(pos, ("install", "run", "inject", "install-all", "runpip"))
+    if not pos or pos[0] not in ("install", "run", "inject", "install-all", "runpip"):
         return []
     names = _opt(opts, "--spec") or pos[1:2 if pos[0] == "run" else None]
+    if pos[0] == "runpip":
+        return [Dep("pypi", "pipx runpip", source="unverified", origin="runpip")]
+    if _opt(opts, "-e", "--editable") or _has(opts, "--editable", "-e"):
+        return [Dep("pypi", s, source="local-archive", origin=s) for s in (names or ["editable"])]
     if pos[0] == "inject":
         names = pos[2:]
     return [Dep(d.eco, d.name, d.spec, d.source, d.origin, runs=pos[0] == "run")
@@ -412,7 +440,8 @@ def _pipx(args: list[str], cwd: str | None) -> list[Dep]:
 _NPM_V = {"--registry", "--prefix", "-C", "--workspace", "-w", "--tag", "--userconfig", "--cache", "--loglevel",
           "--otp", "--scope", "--omit", "--include", "--install-strategy", "--before", "--filter", "-F", "--dir",
           "--cwd", "--package", "-p", "--call", "-c", "--global-folder", "--modules-folder", "--network-concurrency",
-          "--use-yarn-cache", "--config"}
+          "--use-yarn-cache", "--config", "--proxy", "--https-proxy", "--cafile", "--globalconfig", "--npmrc",
+          "--fetch-retries", "--noproxy", "--cert", "--key", "--ca", "--script-shell", "--store-dir", "--cwd-x"}
 _NPM_ADD = {"install", "i", "add", "in", "ins", "inst", "insta", "instal", "isnt", "isnta", "isntal", "isntall",
             "install-test", "it", "a"}
 _NPMNAME = re.compile(r"^(@[A-Za-z0-9~._-]+/)?[A-Za-z0-9~][A-Za-z0-9~._-]*")
@@ -456,6 +485,7 @@ def _npmfam(prog: str, args: list[str], cwd: str | None) -> list[Dep]:
         if not pk and first and _local_bin(first[0], cwd):
             return []
         return mk(pk or first, runs=True)
+    pos = _from_verb(pos, _NPM_ADD | {"create", "init", "dlx", "x", "exec", "global"}) if prog != "yarn" else pos
     if not pos:
         return []
     verb, rest = pos[0], pos[1:]
@@ -520,6 +550,7 @@ _GEM_V = {"-v", "--version", "-i", "--install-dir", "-n", "--bindir", "--source"
 
 def _gem(prog: str, args: list[str]) -> list[Dep]:
     pos, opts = _split(args, _GEM_V)
+    pos = _from_verb(pos, ("install", "i", "add"))
     if not pos or pos[0] not in (("install", "i") if prog == "gem" else ("add",)):
         return []
     src = _opt(opts, "--source", "-s", "--git", "--github")
@@ -542,11 +573,14 @@ _CARGO_V = {"-F", "--features", "--rename", "-p", "--package", "--manifest-path"
 
 
 def _cargo(args: list[str]) -> list[Dep]:
+    args = [a for a in args if not re.fullmatch(r"\+[\w.-]+", a)]  # `cargo +nightly add x`
     pos, opts = _split(args, _CARGO_V)
+    pos = _from_verb(pos, ("add", "install"))
     if not pos or pos[0] not in ("add", "install"):
         return []
     if _opt(opts, "--path"):
-        return []
+        return [Dep("crates", s.split("@", 1)[0], source="local-archive", origin=_opt(opts, "--path")[0])
+                for s in (pos[1:] or ["path"])]
     git = _opt(opts, "--git")
     reg = _opt(opts, "--registry", "--index")
     out = []
@@ -572,6 +606,33 @@ def _dotnet(args: list[str]) -> list[Dep]:
     else:
         return []
     return [Dep("nuget", n, source="custom-registry" if src else "registry", origin=src[0] if src else "") for n in names]
+
+
+_DENO_REMOTE = re.compile(r"^(?:https?://|npm:|jsr:|git\+|git@)", re.IGNORECASE)
+
+
+def _deno(args: list[str]) -> list[Dep]:
+    """`deno add|install|run|cache|eval` of a URL, npm: or jsr: spec fetches and runs foreign code."""
+    pos, _ = _split(args, {"--config", "-c", "--import-map", "--lock", "--cert", "--location", "--reload", "-r",
+                           "--name", "-n", "--root", "--env-file", "--env"})
+    pos = _from_verb(pos, ("add", "install", "run", "cache", "eval", "x", "serve", "test"))
+    if not pos or pos[0] not in ("add", "install", "run", "cache", "eval", "x", "serve", "test"):
+        return []
+    return [Dep("deno", s, source="unverified", origin=s) for s in pos[1:] if _DENO_REMOTE.match(s)]
+
+
+def _nuget(args: list[str]) -> list[Dep]:
+    low = [a.lower() for a in args]
+    if not args or low[0] not in ("install", "restore", "update"):
+        return []
+    src = ""
+    for k, a in enumerate(low):
+        if a in ("-source", "-s", "-configfile") and k + 1 < len(args):
+            src = args[k + 1]
+    names = [a for a in args[1:2] if not a.startswith("-")]
+    if src:
+        return [Dep("nuget", n or "packages", source="custom-registry", origin=src) for n in (names or [""])]
+    return [Dep("nuget", n) for n in names]
 
 
 def _openupm(args: list[str]) -> list[Dep]:
@@ -626,7 +687,7 @@ _WRAP_VALUE = {"-u", "-g", "-n", "-C", "-p", "-h", "-U", "-I", "-L", "-P", "-a",
 _SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish", "ash"}
 _MANAGERS = {"pip", "pipx", "uv", "uvx", "poetry", "pdm", "npm", "npx", "pnpm", "pnpx", "yarn", "bun", "bunx", "brew",
              "gem", "bundle", "cargo", "dotnet", "openupm", "openupm-cli", "go", "conda", "mamba", "micromamba",
-             "composer", "pub", "corepack"}
+             "composer", "pub", "corepack", "deno", "nuget"}
 _VERBS = {"install", "add", "i", "dlx", "x", "exec", "tap", "run", "tool", "create", "init", "get", "require"}
 _RUN_VERBS = {"run", "run-script", "rum", "urn", "test", "t", "tst", "start", "stop", "restart"}
 
@@ -715,6 +776,10 @@ def _parse_args(prog: str, args: list[str], cwd: str | None) -> list[Dep]:
         return _openupm(args)
     if prog == "go":
         return _go(args)
+    if prog == "deno":
+        return _deno(args)
+    if prog == "nuget":
+        return _nuget(args)
     if prog in ("conda", "mamba", "micromamba", "composer", "pub", "dart", "flutter"):
         return _other(prog, args)
     return []
@@ -877,6 +942,21 @@ _SHELL_KEYWORDS = re.compile(r"(^|[;&|\n(]\s*)(?:(?:if|then|else|elif|do|while|u
                              r"timeout\s+(?:-[sk]\s+\S+\s+)*\S+|for\s+\w+\s+in\s+[^;]*;\s*do)\s+)+")
 
 
+_CONFIG_KEYS = re.compile(r"registry|proxy|index|source|script-shell|cafile|cert|ca\b|mirror|repositor|userconfig|"
+                          r"globalconfig|prefix|shell", re.IGNORECASE)
+
+
+def _config_redirect(prog: str, args: list[str]) -> bool:
+    """`npm config set registry x`, `npm set registry x`, `pip config set global.index-url x`, `yarn config set`."""
+    if prog not in ("npm", "pnpm", "yarn", "pip", "pip3", "uv", "cargo", "poetry", "pdm", "bun"):
+        return False
+    a = [x for x in args if not x.startswith("-")]
+    if a[:2] and a[0] in ("config", "set") and (a[0] == "set" or a[1] in ("set", "edit", "delete", "unset", "add")):
+        return a[0] == "set" and prog in ("npm", "pnpm") or a[0] == "config" and (
+            a[1] in ("edit",) or any(_CONFIG_KEYS.search(x) for x in a[2:]))
+    return False
+
+
 def _parse(command: str, cwd: str | None, _depth: int) -> tuple[list[Dep], list[str]]:
     from .tool_hints import _segments
 
@@ -934,6 +1014,8 @@ def _parse(command: str, cwd: str | None, _depth: int) -> tuple[list[Dep], list[
             deps += d
             notes += n
             continue
+        if _config_redirect(prog, args):
+            notes.append(f"`{prog} config` changes where later installs come from (registry, proxy, index, scripts)")
         if prog in _TOOL_RUNNERS and _depth < 3 and (k := _runner_cmd(prog, args)) is not None:
             d, n = _parse(shlex.join(args[k:]), cwd, _depth + 1)  # `uv run pip install x`, `poetry run pip ...`
             deps += d
@@ -1787,12 +1869,17 @@ _SOURCE_VARS = re.compile(
     r"|YARN_(?:REGISTRY|NPM_REGISTRY_SERVER|RC_FILENAME)|BUN_CONFIG_REGISTRY|PNPM_\w*REGISTRY\w*|GEM_(?:SOURCE|HOST)"
     r"|BUNDLE_\w*(?:MIRROR|SOURCE)\w*|HOMEBREW_(?:BOTTLE_DOMAIN|API_DOMAIN|ARTIFACT_DOMAIN|BREW_GIT_REMOTE|CORE_GIT_REMOTE)"
     r"|CARGO_(?:REGISTRIES_\w+|HOME|REGISTRY_\w+|SOURCE_\w+)|NUGET_\w*SOURCE\w*|GOPROXY|GONOSUMDB|GOFLAGS|GOPRIVATE"
-    r"|GONOSUMCHECK|GOINSECURE)=")
+    r"|GONOSUMCHECK|GOINSECURE|RUBYOPT|RUBYLIB|NODE_OPTIONS|NODE_PATH|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME"
+    r"|PIP_(?:PROXY|CERT|CLIENT_CERT|PRE|REQUIRE_VIRTUALENV|PYTHON|\w*INDEX\w*)|UV_\w*(?:PROXY|CERT|CONFIG|INDEX)\w*"
+    r"|HTTPS?_PROXY|ALL_PROXY|NPM_CONFIG_\w*(?:PROXY|CAFILE|SCRIPT_SHELL|CERT)\w*|npm_config_\w*(?:proxy|cafile|script_shell)\w*"
+    r"|CARGO_NET_\w+|CARGO_BUILD_RUSTC\w*|RUSTC_WRAPPER|BUNDLE_GEMFILE|DENO_\w*|SSL_CERT_FILE|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE)=")
 _SOURCE_OPTS = re.compile(
     r"(?:^|\s)(?:--(?:index-url|extra-index-url|find-links|trusted-host|index|default-index|registry|source|"
     r"sources|path|git|branch|tag|rev|editable|no-index|config-file|userconfig|pip-args|spec|from|url|repo|"
-    r"repository|mirror|insecure)\b|-[eif](?:\s|$)|-[eif]\S)")
-_SOURCE_TOKENS = re.compile(r"(?:://|\bgit\+|\bgit@|\bfile:|\blink:|\bportal:|\bworkspace:|\bnpm:|"
+    r"repository|mirror|insecure|config|proxy|https-proxy|cert|cafile|client-cert|python|globalconfig|npmrc|"
+    r"script-shell|configfile|keyring-provider|allow-insecure-host)\b|-[Ss]ource\b|(?:^|\s)-[Ss]\s|-[eif](?:\s|$)|-[eif]\S)")
+_SOURCE_TOKENS = re.compile(r"(?:\bcargo\s+\+[\w.-]+|(?:\bnpm|\bpnpm|\byarn|\bpip3?|\buv|\bpoetry|\bpdm|\bcargo)\s+(?:config|set)\b[^\n;&|]*"
+                            r"(?:registry|proxy|index|source|script-shell)|://|\bgit\+|\bgit@|\bfile:|\blink:|\bportal:|\bworkspace:|\bnpm:|"
                             r"(?:^|[\s=@])\.{0,2}/|(?:^|\s)~/|\.(?:whl|tar\.gz|tgz|zip|gem|nupkg)\b)")
 
 

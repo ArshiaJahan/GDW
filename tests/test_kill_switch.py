@@ -14,6 +14,7 @@ pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX process trees")
 
 @pytest.fixture
 def app(tmp_path):
+    ks._ACTIVE.clear()
     return AppState(db_path=tmp_path / "ks.db")
 
 
@@ -299,3 +300,93 @@ def test_a_process_that_sheds_the_marker_and_detaches_is_still_found(tmp_path):
         assert child not in ks._escaped([str(tmp_path / "elsewhere")])
     finally:
         os.kill(child, 9)
+
+
+# --- r2-04: an escaped process that also chdir()s away from the project -----------------------------------------
+
+_ESCAPE_PY = ("import os,sys,time\nif os.fork()==0:\n os.setsid()\n os.chdir('/')\n print(os.getpid(),flush=True)\n"
+              " time.sleep(40)\n")
+
+
+def _escape(extra_env=None):
+    import subprocess
+    env = {k: v for k, v in os.environ.items() if k != ks.MARK_VAR}
+    env.update(extra_env or {})
+    p = subprocess.Popen([sys.executable, "-c", _ESCAPE_PY], cwd="/", stdout=subprocess.PIPE, env=env)
+    child = int(p.stdout.readline())
+    p.wait()
+    return child
+
+
+def _gone(pid, wait=2.0):
+    import time as _t
+    end = _t.time() + wait
+    while _t.time() < end:
+        if not alive(pid):
+            return True
+        _t.sleep(0.1)
+    return not alive(pid)
+
+
+def _reap(*pids):
+    for pid in pids:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, 9)
+
+
+darwin_only = pytest.mark.skipif(sys.platform != "darwin", reason="macOS responsibility attribution")
+
+
+@darwin_only
+async def test_kill_session_catches_a_detached_process_that_chdir_d_away(app):
+    a = app.store.create()["id"]
+    ks.agent_env_marker(a)
+    await asyncio.sleep(0.2)
+    child = _escape()
+    try:
+        res = await ks.kill_session(app, a, "test")
+        assert child in res["killed"] and res["left"] == [] and _gone(child)
+    finally:
+        _reap(child)
+
+
+@darwin_only
+async def test_kill_session_leaves_a_detached_process_that_may_be_another_sessions(app):
+    import subprocess
+    a, b = app.store.create()["id"], app.store.create()["id"]
+    ks.agent_env_marker(a)
+    ks.agent_env_marker(b)
+    b_agent = subprocess.Popen(["sleep", "40"])  # session b still has an agent running
+    ks.track_pid(app, b, b_agent.pid)
+    await asyncio.sleep(0.2)
+    child = _escape()
+    try:
+        res = await ks.kill_session(app, a, "test")
+        assert child not in res["killed"] and child in res.get("unattributed", []) and alive(child)
+        # a process of ours that carries our own session's values is attributed even while another session runs
+        mine = _escape({"ANTHROPIC_BASE_URL": f"http://127.0.0.1:1/broker/anthropic/{b}"})
+        ks.agent_env_marker(a)
+        res = await ks.kill_session(app, a, "test")
+        assert mine not in res["killed"] and alive(mine)  # it names session b: never ours
+        res = await ks.kill_session(app, b, "test")
+        assert mine in res["killed"] and _gone(mine)
+    finally:
+        _reap(child, b_agent.pid)
+
+
+@darwin_only
+async def test_kill_session_ignores_detached_processes_older_than_its_agents_and_finished_sessions(app):
+    a, b = app.store.create()["id"], app.store.create()["id"]
+    old = _escape()  # started before session a's agents
+    await asyncio.sleep(0.2)
+    ks.agent_env_marker(b)
+    ks._close_span(b)  # b's agents are over: no longer ambiguous
+    ks.agent_env_marker(a)
+    await asyncio.sleep(0.2)
+    new = _escape()
+    try:
+        res = await ks.kill_session(app, a, "test")
+        assert new in res["killed"] and _gone(new)
+        assert old not in res["killed"] and alive(old)
+    finally:
+        _reap(old, new)

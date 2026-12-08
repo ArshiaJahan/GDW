@@ -111,6 +111,15 @@ async def test_job_budget_reserves_running_units_caps(app):
     assert not waiter.done()  # 0 spent + 2 x 2.00 the running units may still spend >= 3.00: wait
     running.status = "done"
     await asyncio.wait_for(waiter, 3)  # room again once it finished
+    # an admitted sibling that is still queued (starting up) reserves too; an unadmitted queued one does not
+    running.status, running.budget_admitted = "queued", True
+    other.status = "running"
+    waiter = asyncio.create_task(mgr._wait_for_budget_room(new))
+    await asyncio.sleep(0.2)
+    assert not waiter.done()
+    running.budget_admitted = False
+    await asyncio.wait_for(waiter, 3)
+    running.status = "done"
     app.config.delegation["job_budget_usd"] = 0.0
     await mgr._wait_for_budget_room(new)  # no budget: never waits
     app.config.delegation["job_budget_usd"] = 3.0
@@ -121,6 +130,67 @@ async def test_job_budget_reserves_running_units_caps(app):
         await mgr._wait_for_budget_room(new)
     for k in ("r1", "r2", "n1"):
         mgr.subs.pop(k, None)
+
+
+class _BudgetUnit:
+    def __init__(self, sid, i, status="queued", run_cap=None):
+        self.id, self.session_id, self.status, self.run_cap = i, sid, status, run_cap
+        self.usage = type("u", (), {"cost_usd": 0.0})()
+        self.budget_admitted = False
+
+
+async def test_job_budget_reserves_units_admitted_at_the_same_moment(app):
+    """r2-09: a wave of queued units can't all pass the budget check together; admitted siblings reserve against each other."""
+    s = app.store.create()
+    app.turn_started[s["id"]] = 0
+    app.config.delegation["job_budget_usd"] = 0.60
+    app.config.delegation["subagent_spend_cap_usd"] = 0.50
+    mgr = app.extensions["subagents"]
+    mgr.budget_poll_s = 0.02
+    units = [_BudgetUnit(s["id"], f"w{i}") for i in range(3)]
+    for u in units:
+        mgr.subs[u.id] = u
+    tasks = [asyncio.create_task(mgr._wait_for_budget_room(u)) for u in units]
+    await asyncio.sleep(0.2)
+    # the first is admitted; with 0.50 reserved of 0.60 a second still fits (0.50 < 0.60), the third must wait
+    assert sum(t.done() for t in tasks) == 2 and tasks[0].done() and tasks[1].done() and not tasks[2].done()
+    units[0].status = "done"  # a finished sibling stops reserving...
+    units[1].status = "done"
+    await asyncio.wait_for(tasks[2], 3)  # ...and the waiting unit is admitted rather than failed
+    for u in units:
+        mgr.subs.pop(u.id, None)
+
+
+async def test_job_budget_ordinary_wave_runs_and_uncapped_units_start_one_at_a_time(app):
+    s = app.store.create()
+    app.turn_started[s["id"]] = 0
+    mgr = app.extensions["subagents"]
+    mgr.budget_poll_s = 0.02
+    # ordinary wave: room for every unit's cap, nobody waits
+    app.config.delegation["job_budget_usd"] = 10.0
+    app.config.delegation["subagent_spend_cap_usd"] = 1.0
+    wave = [_BudgetUnit(s["id"], f"o{i}") for i in range(4)]
+    for u in wave:
+        mgr.subs[u.id] = u
+    await asyncio.wait_for(asyncio.gather(*[mgr._wait_for_budget_room(u) for u in wave]), 2)
+    assert all(u.budget_admitted for u in wave)
+    for u in wave:
+        mgr.subs.pop(u.id, None)
+    # no per-unit cap anywhere: an uncapped unit reserves the whole budget, so the units run one at a time
+    app.config.delegation["subagent_spend_cap_usd"] = 0
+    solo = [_BudgetUnit(s["id"], f"u{i}") for i in range(3)]
+    for u in solo:
+        mgr.subs[u.id] = u
+    tasks = [asyncio.create_task(mgr._wait_for_budget_room(u)) for u in solo]
+    await asyncio.sleep(0.2)
+    assert [t.done() for t in tasks] == [True, False, False]
+    solo[0].status = "done"
+    await asyncio.sleep(0.2)
+    assert [t.done() for t in tasks] == [True, True, False]
+    solo[1].status = "failed"
+    await asyncio.wait_for(tasks[2], 3)
+    for u in solo:
+        mgr.subs.pop(u.id, None)
 
 
 async def test_concurrent_writers_get_worktrees(app, tmp_path):

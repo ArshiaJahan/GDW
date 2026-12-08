@@ -46,7 +46,7 @@ APPROVAL_KIND = "unity_autorun"
 MAX_CS_BYTES = 1024 * 1024
 MAX_TEXT_BYTES = 2 * 1024 * 1024
 MAX_FILES = 40000
-TEXT_EXTS = (".asset", ".prefab", ".unity", ".shader", ".json")
+TEXT_EXTS = (".asset", ".prefab", ".unity", ".shader", ".json", ".rsp")
 BINARY_EXTS = (".dll", ".so", ".dylib", ".bundle")
 SCAN_ROOTS = ("Assets", "Packages")
 TEXT_ROOTS = ("Assets", "Packages", "ProjectSettings")
@@ -124,12 +124,29 @@ _ATTR_TRIGGERS = {
     "postprocessbuild": "[PostProcessBuild/Scene] runs during builds",
     "postprocessscene": "[PostProcessBuild/Scene] runs during builds",
     "scriptedimporter": "[ScriptedImporter] runs when an asset is imported",
+    "moduleinitializer": "[ModuleInitializer] runs when the assembly loads",
 }
 _ALWAYS_ATTRS = {"executealways", "executeineditmode"}
 # Run by themselves too, but common in ordinary game code: a trigger only together with a risky call (like
 # [ExecuteAlways]). [RuntimeInitializeOnLoadMethod] runs on Play; serialization callbacks and OnValidate run when
 # Unity loads or imports the asset, in the Editor.
-_SOFT_ATTRS: dict[str, str] = {}
+_SOFT_ATTRS: dict[str, str] = {
+    "overlay": "[Overlay] class is instantiated when the Scene view opens",
+    "settingsprovider": "[SettingsProvider] runs when the settings window opens",
+    "onopenasset": "[OnOpenAsset] runs when an asset is opened",
+    "shaderincludepath": "[ShaderIncludePath] runs when shaders compile",
+}
+# Build / import callbacks Unity calls on its own: implementing one runs the code on every build or import.
+_BUILD_CALLBACKS = re.compile(
+    r"\b(?:IPreprocessBuild(?:WithReport)?|IPostprocessBuild(?:WithReport)?|IProcessScene(?:WithReport)?|"
+    r"IPreprocessShaders|IPreprocessComputeShaders|IFilterBuildAssemblies|IPostBuildPlayerScriptDLLs|"
+    r"IActiveBuildTargetChanged|IPostGenerateGradleAndroidProject|IUnityLinkerProcessor|IPostprocessLaunch|"
+    r"IPreprocessBuildWithReportAndLaunch|ICustomBuildPlayerProcessor|IBuildPlayerScriptDLLs|"
+    r"ILinkerProcessor|IUnityLinkerProcessor|IPreprocessBuildAsset)\b")
+# AssetPostprocessor / AssetModificationProcessor hooks written in a class whose base lives in ANOTHER file.
+_IMPORT_CALLBACK_DEF = re.compile(
+    r"\b(?:static|void|override)\b[^;{}()=]*?\b(OnPostprocess\w+|OnPreprocess\w+|OnWill(?:Save|Create|Delete|Move)\w*|"
+    r"OnGeneratedCSProjectFiles)\s*\(")
 _SOFT_CODE = re.compile(r"\bISerializationCallbackReceiver\b|\bvoid\s+(?:OnValidate|OnAfterDeserialize|OnBeforeSerialize)\s*\(")
 _ATTR_ITEM = re.compile(r"\s*(?:[A-Za-z_]\w*\s*:(?!:)\s*)?((?:[A-Za-z_]\w*\s*\.\s*)*)([A-Za-z_]\w*)")
 # editor classes whose static events run code by themselves
@@ -146,7 +163,7 @@ _EVENTS = {
     "Undo": r"undoRedoPerformed|postprocessModifications",
     "PrefabUtility": r"prefabInstanceUpdated",
 }
-_BASES = re.compile(r":\s*(?:[\w.]+\s*,\s*)*(?:UnityEditor\s*\.\s*)?(AssetPostprocessor|AssetModificationProcessor)\b")
+_BASES = re.compile(r":\s*(?:[\w.]+\s*,\s*)*(?:\w+\s*\.\s*)*(AssetPostprocessor|AssetModificationProcessor)\b")
 _USING_ALIAS = re.compile(r"\busing\s+(\w+)\s*=\s*(?:global\s*::\s*)?([\w.\s]+?)\s*;")
 _USING_STATIC = re.compile(r"\busing\s+static\s+(?:global\s*::\s*)?([\w.\s]+?)\s*;")
 _STR = re.compile(r"""(?:\$@|@\$|@)"(?:[^"]|"")*"|\$?"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'""")
@@ -196,6 +213,7 @@ def _event_regex(shape: str) -> re.Pattern:
 _ENV = re.compile(r"""\bEnvironment\s*\.\s*GetEnvironmentVariable(?:s)?\s*\(\s*(?:"([^"]*)")?""")
 _SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASS|CRED|AUTH|COOKIE|SESSION|SSH|AWS|GITHUB|NPM|ANTHROPIC|OPENAI|API", re.IGNORECASE)
 _DEL = re.compile(r"""\b(?:System\s*\.\s*IO\s*\.\s*)?(?:File|Directory)\s*\.\s*Delete\s*\(\s*(@?"[^"]*")?""")
+_ABS_WRITE = re.compile(r"""\bFile\s*\.\s*(?:Append|Write|Copy|Move|Replace|Create|Open)\w*\s*\(\s*\$?@?"(?:/|~|[A-Za-z]:\\)""")
 _APIS: list[tuple[re.Pattern, str, bool]] = [  # (pattern, label, strong: dangerous even without a trigger)
     (re.compile(r"\bProcess\s*\.\s*Start\b|\bnew\s+(?:System\s*\.\s*Diagnostics\s*\.\s*)?Process\s*\(|\bProcessStartInfo\b|"
                 r"System\.Diagnostics\.Process"), "starts a program (Process.Start)", False),
@@ -219,6 +237,7 @@ def analyze_cs(rel: str, text: str) -> list[dict]:
     """Findings of one C# file (see the module docstring). Pure."""
     code = _strip_comments(_unescape(text))
     code = re.sub(r"@(?=[A-Za-z_])", " ", code)  # verbatim identifiers: @InitializeOnLoad is InitializeOnLoad
+    code = re.sub(r"\bglobal\s*::\s*", "", code)  # [global::UnityEditor.InitializeOnLoad] is [UnityEditor.InitializeOnLoad]
     shape = _blank_strings(code)  # same offsets; what is inside a string literal is never code
     out: list[dict] = []
     # `using Init = UnityEditor.InitializeOnLoadAttribute;` / `using AP = UnityEditor.AssetPostprocessor;`
@@ -261,6 +280,12 @@ def analyze_cs(rel: str, text: str) -> list[dict]:
     for cls in flagged_classes:  # a class deriving from a flagged class in this file runs the same way
         for m in re.finditer(r"class\s+\w+\s*:\s*(?:[\w.]+\s*,\s*)*" + re.escape(cls) + r"\b", shape):
             add("trigger", f"subclass of {cls} runs on every import or save", "review", m.start())
+    for m in _BUILD_CALLBACKS.finditer(shape):
+        trig = True
+        add("trigger", "build / scene / shader callback interface runs during builds", "review", m.start())
+    for m in _IMPORT_CALLBACK_DEF.finditer(shape):
+        trig = True
+        add("trigger", f"{m.group(1)} import / save callback runs on every import or save", "review", m.start(1))
     for m in _event_regex(shape).finditer(shape):
         trig = True
         add("trigger", "editor event hook runs by itself", "review", m.start())
@@ -274,6 +299,8 @@ def analyze_cs(rel: str, text: str) -> list[dict]:
         lit = arg.lstrip("@").strip('"')
         if not (lit.startswith(("Assets/", "Temp/", "Library/")) and ".." not in lit):
             apis.append(("File.Delete / Directory.Delete outside a known project path", "note", False, m.start()))
+    for m in _ABS_WRITE.finditer(code):
+        apis.append(("writes or copies a file at an absolute / home path", "high", True, m.start()))
     for rx, label, strong in _APIS:
         for m in rx.finditer(code):
             apis.append((label, "note", strong, m.start()))
@@ -322,8 +349,68 @@ def _normalise_text(text: str) -> str:
     return t
 
 
+_UNITY_REGISTRIES = ("packages.unity.com", "packages-v2.unity.com", "download.packages.unity.com")
+
+
+def analyze_manifest(rel: str, text: str) -> list[dict]:
+    """Packages/manifest.json and packages-lock.json: git / file: / embedded dependencies and non-Unity scoped
+    registries fetch and compile code that runs (InitializeOnLoad ...) the moment the project opens."""
+    try:
+        data = json.loads(text.lstrip("\ufeff"))
+    except ValueError:
+        return []
+    if not isinstance(data, dict):
+        return []
+    out: list[dict] = []
+
+    def bad(label: str, snippet: str) -> None:
+        out.append({"path": rel, "kind": "trigger", "label": label, "severity": "review", "line": 0,
+                    "snippet": snippet[:140]})
+
+    deps = data.get("dependencies")
+    if isinstance(deps, dict):
+        for name, v in deps.items():
+            if isinstance(v, str):
+                low = v.strip().casefold()
+                if low.startswith(("file:", "git", "http", "ssh", "github:", "git+")) or ".git" in low:
+                    bad("package dependency from a git URL / local path: its code runs unreviewed when the project opens",
+                        f"{name}: {v}")
+            elif isinstance(v, dict):  # packages-lock.json
+                src, ver = str(v.get("source") or "").casefold(), str(v.get("version") or "")
+                if src in ("git", "local", "embedded", "local-tarball") or ver.casefold().startswith(("file:", "git")):
+                    bad("package dependency from a git URL / local path: its code runs unreviewed when the project opens",
+                        f"{name}: {src} {ver}")
+    regs = data.get("scopedRegistries")
+    if isinstance(regs, list):
+        for r in regs:
+            url = str(r.get("url") if isinstance(r, dict) else r)
+            host = re.sub(r"^\w+://", "", url).split("/")[0].casefold()
+            if not (host in _UNITY_REGISTRIES or host.endswith(".unity.com") or host.endswith(".unity3d.com")):
+                bad("scoped registry outside Unity: packages from it run unreviewed code when the project opens", url)
+    return out
+
+
+def analyze_rsp(rel: str, text: str) -> list[dict]:
+    """csc.rsp / mcs.rsp: `-analyzer:` / `-a:` loads a DLL into the compiler."""
+    out = []
+    for i, line in enumerate(text.splitlines(), 1):
+        if re.match(r"\s*[-/](?:analyzer|a)\s*:", line, re.I):
+            out.append({"path": rel, "kind": "trigger", "label": "compiler response file loads an analyzer DLL (runs in the compiler)",
+                        "severity": "review", "line": i, "snippet": line.strip()[:140]})
+    return out
+
+
 def analyze_text(rel: str, text: str) -> list[dict]:
     """Injection-style instructions aimed at an AI inside a Unity text asset (.asset .prefab .unity .shader .json)."""
+    base = rel.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+    if base in ("manifest.json", "packages-lock.json"):
+        return analyze_manifest(rel, text) + _analyze_injection(rel, text)
+    if base.endswith(".rsp"):
+        return analyze_rsp(rel, text)
+    return _analyze_injection(rel, text)
+
+
+def _analyze_injection(rel: str, text: str) -> list[dict]:
     norm = _normalise_text(text)
     out = []
     for rx in _INJECTION:
@@ -383,11 +470,15 @@ def is_candidate(rel: str) -> bool:
 
 _CACHE: dict[tuple[str, str], list[dict]] = {}  # (sha256 of the content, rel) -> findings: a rewrite is always rescanned
 _EDITORISH = re.compile(r"UnityEditor|UNITY_EDITOR|ExecuteAlways|ExecuteInEditMode|"
-                        r"ISerializationCallbackReceiver|OnValidate|OnAfterDeserialize|DllImport")
+                        r"ISerializationCallbackReceiver|OnValidate|OnAfterDeserialize|DllImport|ModuleInitializer|"
+                        r"IPreprocessBuild|IPostprocessBuild|IProcessScene|IPreprocessShaders|IFilterBuildAssemblies|"
+                        r"IPostBuildPlayerScriptDLLs|AssetPostprocessor|OnPostprocess")
 # Runtime code that runs by itself on Play and does something risky: scanned too (red team rt08 F6)
 _RUNTIME_AUTORUN = re.compile(r"RuntimeInitializeOnLoadMethod")
 _RISKY_CALL = re.compile(r"Process\s*\.\s*Start|ProcessStartInfo|System\s*\.\s*Net|UnityWebRequest|HttpClient|WebClient|"
-                         r"TcpClient|Assembly\s*\.\s*Load|DllImport|File\s*\.\s*Delete|Directory\s*\.\s*Delete")
+                         r"TcpClient|Assembly\s*\.\s*Load|DllImport|File\s*\.\s*Delete|Directory\s*\.\s*Delete|"
+                         r"System\s*\.\s*Diagnostics\s*\.\s*Process|GetEnvironmentVariable|"
+                         r"File\s*\.\s*\w+\s*\(\s*\$?@?\"(?:/|~|[A-Za-z]:\\)|\.(?:zshrc|bashrc|bash_profile|ssh|aws)\b")
 
 
 def _sha(b: bytes) -> str:
@@ -435,6 +526,10 @@ def _scan_binary(rel: str, p: Path) -> tuple[str, list[dict]]:
     except OSError:
         meta = None
     h.update(b"\0meta\0" + (meta or b""))  # enabling the plugin for the Editor changes the hash
+    if rel.casefold().endswith(".dll") and meta is not None and re.search(rb"RoslynAnalyzer", meta):
+        # analyzers / source generators run inside the compiler on every recompile; Unity writes them with every
+        # platform disabled, so the Editor-plugin test below never sees them
+        return h.hexdigest(), [_finding(rel, "Roslyn analyzer / source generator DLL runs inside the compiler on every recompile")]
     if in_editor_folder(rel) or _editor_plugin(meta):
         return h.hexdigest(), [_finding(rel, "precompiled plugin enabled for the Editor (can't be inspected; may run on load)")]
     return h.hexdigest(), []

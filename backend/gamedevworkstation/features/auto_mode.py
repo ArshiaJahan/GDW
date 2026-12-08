@@ -153,7 +153,8 @@ def _git_rewrites(sub: str | None, after: list[str]) -> bool:
     if sub == "pull":
         return "r" in shorts or "--rebase" in longs
     if sub == "branch":
-        return "D" in shorts or (("d" in shorts or "--delete" in longs) and ("f" in shorts or "--force" in longs))
+        return bool("D" in shorts or "f" in shorts or "--force" in longs
+                    or (("d" in shorts or "--delete" in longs) and ("f" in shorts or "--force" in longs)))
     if sub == "tag":
         return "d" in shorts or "--delete" in longs
     if sub == "reflog":
@@ -163,7 +164,7 @@ def _git_rewrites(sub: str | None, after: list[str]) -> bool:
     if sub == "prune":
         return True
     if sub == "update-ref":  # deleting a ref, or moving HEAD / a branch: commits can drop out of reach
-        return bool("d" in shorts or (pos and (pos[0] == "HEAD" or pos[0].startswith("refs/heads/"))))
+        return bool("d" in shorts or (pos and (pos[0] == "HEAD" or pos[0].startswith(("refs/heads/", "refs/replace/")))))
     if sub == "read-tree":
         return bool(longs & {"--reset"} or "u" in shorts)
     if sub == "fetch":
@@ -171,15 +172,22 @@ def _git_rewrites(sub: str | None, after: list[str]) -> bool:
     if sub in ("checkout", "switch"):
         return bool("f" in shorts or "B" in shorts or "C" in shorts or longs & {"--force", "--discard-changes", "--force-create"}
                     or (sub == "checkout" and pos[-1:] == ["."]))
-    if sub == "restore":
+    if sub == "restore":  # restoring single files is like `checkout -- file`: left to the classifier
         return "." in pos
     if sub == "stash":
-        return bool(pos and pos[0] in ("drop", "clear"))
+        return bool(pos and pos[0] in ("drop", "clear")
+                    or "u" in shorts or "a" in shorts or longs & {"--include-untracked", "--all"})
+    if sub == "replace":  # swaps what every later command sees for a commit
+        return True
+    if sub == "remote":
+        return bool(pos and pos[0] in ("set-url", "seturl"))
     return False
 
 
 def _segment_rewrites_history(tokens: list[str]) -> bool:
     for i, raw in enumerate(tokens):
+        if _word(raw) == "git" and any(t.lower().startswith("refs/replace/") for t in tokens[i + 1:]):
+            return True
         if raw.lstrip("\\").rsplit("/", 1)[-1].lower() == "git" and _git_rewrites(*_git_sub(tokens[i + 1:])):
             return True
     return False
@@ -412,13 +420,18 @@ _REMOTE_DESTRUCTIVE = re.compile(
     r"\bgh\s+(?:repo\s+(?:delete|archive|rename|edit\s+--visibility)|secret\s+(?:set|delete|remove)|"
     r"release\s+delete|variable\s+(?:set|delete)|api\b[^|;&\n]*(?:-X|--method)\s*['\"]?(?:DELETE|PUT|PATCH))|"
     r"\baws\s+s3\s+(?:rm\b|rb\b|sync\b[^|;&\n]*--delete)|\bgsutil\s+(?:-m\s+)?(?:rm|rb)\b|"
-    r"\b(?:pbpaste|xclip|xsel|wl-paste)\b[^;&\n]*\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b", re.I)
+    r"\b(?:pbpaste|xclip|xsel|wl-paste|base64|base32|basenc|xxd|uudecode|openssl|gunzip|gzip|zcat|bzcat|xzcat|unxz|"
+    r"rev|tr|printf)\b[^;&\n]*\|\s*(?:sudo\s+)?(?:\S*/)?(?:ba|z|da|k)?sh\b", re.I)
+_INDIRECT_WORD0 = re.compile(r"^(?:\$\{?[A-Za-z_]|\$\()")  # `$a -rf x` after `a=rm`
 
 
 def _always_ask_reason(command: str, cwd: str | None) -> str | None:
     if _REMOTE_DESTRUCTIVE.search(command):
         return "remote change or clipboard run"
     segs = list(_segments(command))
+    if any(t and _INDIRECT_WORD0.match(t[0]) and len(t) > 1 for t in segs) or \
+            re.search(r"(?:^|[;&|(\n])\s*\$\{?[A-Za-z_]\w*\}?\s+-", command):
+        return "indirect command"
     if any(_segment_is_bulk(t) for t in segs):
         return "bulk delete"
     if any(_segment_rewrites_history(t) for t in segs):

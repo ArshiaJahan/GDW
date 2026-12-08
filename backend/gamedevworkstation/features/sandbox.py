@@ -40,6 +40,10 @@ _TOOL_DIR_ALLOW = {
                ".tmp", "tmp", "cache", "shell_snapshots", "thread-writer-locks", "sqlite", ".sqlite-maintenance.lock",
                "generated_images", "ipc"),
 }
+_TOOL_DIR_ALLOW["Library/Caches"] = (
+    # ~/Library/Caches: only the agent CLIs' own caches, Unity's and Python's. Everything else there (other apps'
+    # update staging *.ShipIt, plugin caches, package-manager caches) is read-only (red team round 2).
+    "claude-cli-nodejs", "Codex", "com.openai.codex", "Unity", "com.unity3d.UnityEditor", "com.apple.python")
 _TOOL_DIR_ALLOW_REGEX = {".codex": (r"[a-z_]+_[0-9]+\.sqlite(-wal|-shm|-journal)?",)}
 # Package-manager caches under ~/Library/Caches that the user's own tools later run code from: read-only. The
 # agent's package managers use GDW's per-project agent cache instead (agent_launch sets their cache variables).
@@ -177,6 +181,7 @@ def build_profile(
     loopback_ports: Iterable[int] = (),
     hide_home: bool = False,
     home_keep: Iterable[str | os.PathLike] = (),
+    git_roots: Iterable[str | os.PathLike] = (),
 ) -> str:
     """Return SBPL text. ``home`` / ``tmpdir`` are overridable for tests. project_writable=False: the project
     stays readable but not writable (Plan mode). hide_home: nothing under the home folder is readable except the
@@ -191,7 +196,8 @@ def build_profile(
     for x in w_dirs:
         if x == "/" or x == home_c:
             raise SandboxError("refusing writable root '/' or the whole home folder")
-    w_dirs += [_canon(a) for a in (_ABS_WRITE_DIRS if abs_write_dirs is None else abs_write_dirs)]
+    shared_tmp = {_canon(a) for a in (_ABS_WRITE_DIRS if abs_write_dirs is None else abs_write_dirs)}
+    w_dirs += sorted(shared_tmp)
     w_dirs += [_canon(Path(home_c) / d) for d in _TOOL_WRITE_DIRS]
     if tmp:
         w_dirs.append(_canon(tmp))
@@ -291,6 +297,15 @@ def build_profile(
         L.append(f"  (regex {_q('^' + tr + '/[^/]+/[^/]+/manifest\\.json$')})")
         L.append(")")
         L.append(f"(deny file-write-unlink (regex {_q('^' + tr + '/[^/]+/[^/]+(/files)?$')}))")
+    for root in git_roots:
+        # .git hooks, config and info of the repo, its submodules and its worktrees: your own git runs them later,
+        # outside the sandbox. Patterns, so submodules and worktrees added from inside are covered too; the letter
+        # classes match .GIT and other spellings on a case-insensitive disk.
+        g = re.escape(_canon(root)) + "/+" + "".join(f"[{c.lower()}{c.upper()}]" if c.isalpha() else re.escape(c)
+                                                    for c in ".git")
+        sub = r"(/+(\./+)*(modules/+.+|worktrees/+[^/]+))?(/+\.)*/+"
+        L.append(f"(deny file-write* (regex {_q('^' + g + sub + '(hooks|info)(/.*)?$')}) "
+                 f"(regex {_q('^' + g + sub + 'config(\\.worktree)?$')}))")
     if hide_home:
         keep = [proj, *_dedupe(w_dirs), *w_files, *[_canon(Path(home_c) / k) for k in HOME_KEEP],
                 *[_canon(k) for k in home_keep]]
@@ -308,9 +323,10 @@ def build_profile(
             ";; network: only the egress proxy and the listed local ports; no direct DNS",
             "(deny network-outbound)",
             *[f'(allow network-outbound (remote ip "localhost:{port}"))' for port in _dedupe([str(x) for x in ports])],
-            ";; local sockets: only ones in the project, temp and tool folders (no ssh-agent, gpg-agent, daemons)",
+            ";; local sockets: only ones in the project, the session's own temp and tool folders (no ssh-agent, gpg-agent,",
+            ";; daemons, and not the Mac-wide /tmp and /var/folders where other apps keep theirs)",
             "(allow network-outbound",
-            *["  " + _subpath(d) for d in _dedupe(w_dirs)],
+            *["  " + _subpath(d) for d in _dedupe(w_dirs) if d not in shared_tmp],
             ")",
             f"(deny network-outbound {_literal(_MDNS_SOCKET)})",
         ]

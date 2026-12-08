@@ -209,21 +209,94 @@ def quarantine(paths: Iterable[str | Path], root: str | Path, sid: str = "", *, 
             dest = batch["dir"] / "files" / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         kind = "symlink" if os.path.islink(full) else "dir" if os.path.isdir(full) else "file"
-        try:
-            os.rename(full, dest)
-        except OSError:
-            # Other volume: copy, then remove (symlinks stay links). The copy is written under .staging/ and
-            # then renamed into files/: inside the sandbox, files/ can be added to but never written or emptied.
+        if _has_shared_inode(full):
+            # A file with another hard link: renaming it would leave the trash copy reachable (and writable)
+            # through the other name. Move to staging, give every multi-link file its own inode, then file it.
             stage = batch["dir"] / ".staging" / uuid.uuid4().hex
             stage.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(full, str(stage))
+            _break_hardlinks(str(stage), ents)
             os.rename(stage, dest)
+        else:
+            try:
+                os.rename(full, dest)
+            except OSError:
+                # Other volume: copy, then remove (symlinks stay links). The copy is written under .staging/ and
+                # then renamed into files/: inside the sandbox, files/ can be added to but never written or emptied.
+                stage = batch["dir"] / ".staging" / uuid.uuid4().hex
+                stage.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(full, str(stage))
+                os.rename(stage, dest)
         batch["entries"].append({"original": full, "rel": rel, "kind": kind, "size": total, "files": ents,
                                  "truncated": trunc,
                                  "sha256": ents[0]["sha256"] if kind == "file" and ents else None})
     if batch is not None:
         finish(batch)
     return ids
+
+
+def _has_shared_inode(path: str) -> bool:
+    """True when `path` is, or (for a folder) contains, a regular file with more than one hard link."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISREG(st.st_mode):
+        return st.st_nlink > 1
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    for dp, _dns, fns in os.walk(path, followlinks=False):
+        for n in fns:
+            try:
+                s2 = os.lstat(os.path.join(dp, n))
+            except OSError:
+                continue
+            if stat.S_ISREG(s2.st_mode) and s2.st_nlink > 1:
+                return True
+    return False
+
+
+def _break_hardlinks(path: str, ents: list[dict]) -> None:
+    """Replace every multi-link regular file under `path` with a private copy (new inode), and record the sha256
+    of what the trash actually holds in `ents`."""
+    by_rel = {e.get("path"): e for e in ents if e.get("kind") == "file"}
+    isdir = os.path.isdir(path) and not os.path.islink(path)
+    files = [(os.path.join(dp, n), os.path.relpath(os.path.join(dp, n), path))
+             for dp, _d, fns in os.walk(path, followlinks=False) for n in fns] if isdir else [(path, ".")]
+    for fp, rel in files:
+        st = os.lstat(fp)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink <= 1:
+            continue
+        tmp = fp + ".gdw-unlink-" + uuid.uuid4().hex[:8]
+        shutil.copy2(fp, tmp)
+        os.replace(tmp, fp)
+        if rel in by_rel:
+            by_rel[rel]["sha256"] = _sha256_file(fp)
+
+
+def _verify_item(d: Path, man: dict) -> list[str]:
+    """Relative paths of trash copies whose content no longer matches the sha256 recorded when trashed.
+    Entries without a recorded hash (older items, symlinks, truncated listings) are not checked."""
+    bad: list[str] = []
+    for e in man.get("entries", []):
+        base = d / "files" / str(e.get("rel", ""))
+        if os.path.islink(base):
+            continue
+        if e.get("kind") == "file" and e.get("sha256") and not e.get("files"):
+            checks = [(base, e["sha256"], e["rel"])]
+        else:
+            checks = []
+            for f in e.get("files") or []:
+                if f.get("kind") == "file" and f.get("sha256"):
+                    fp = base if e.get("kind") == "file" else base / f["path"]
+                    checks.append((fp, f["sha256"], os.path.join(str(e["rel"]), f["path"]) if e.get("kind") != "file" else str(e["rel"])))
+        for fp, want, label in checks:
+            try:
+                if os.path.islink(fp) or _sha256_file(fp) != want:
+                    bad.append(label)
+            except OSError:
+                bad.append(label)
+    return bad
 
 
 def _manifest(item_dir: Path) -> dict:
@@ -270,10 +343,12 @@ def _under_any(path: str, roots: Iterable[str | Path]) -> bool:
 
 
 def restore(item_id: str, *, on_conflict: str = "refuse", trash: Path | None = None,
-            allowed_roots: Iterable[str | Path] | None = None) -> dict:
+            allowed_roots: Iterable[str | Path] | None = None, force: bool = False) -> dict:
     """Put an item back where it was. A path that already exists is never overwritten: on_conflict="refuse"
     (default) restores nothing and lists the conflicts; "rename" restores it beside the original as
-    `<name>.restored-<id>`. Returns {ok, restored, conflicts, reason}."""
+    `<name>.restored-<id>`. Each trash copy is checked against the sha256 recorded when it was trashed: on a
+    mismatch nothing is restored (reason says so, "mismatches" lists the files) unless force=True, which restores
+    anyway and still reports "mismatches". Returns {ok, restored, conflicts, reason, mismatches}."""
     d = _find_item(item_id, trash)
     if d is None:
         return {"ok": False, "restored": [], "conflicts": [], "reason": "no such trash item"}
@@ -301,6 +376,10 @@ def restore(item_id: str, *, on_conflict: str = "refuse", trash: Path | None = N
     if conflicts and on_conflict != "rename":
         return {"ok": False, "restored": [], "conflicts": conflicts,
                 "reason": "something already exists at these paths; nothing was restored"}
+    mismatches = _verify_item(d, man)
+    if mismatches and not force:
+        return {"ok": False, "restored": [], "conflicts": conflicts, "mismatches": mismatches,
+                "reason": "trash copy changed since it was deleted (content hash mismatch): " + ", ".join(mismatches[:5])}
     done: list[str] = []
     for e in man["entries"]:
         src = d / "files" / e["rel"]
@@ -318,7 +397,7 @@ def restore(item_id: str, *, on_conflict: str = "refuse", trash: Path | None = N
             shutil.move(str(src), dst)
         done.append(dst)
     shutil.rmtree(d, ignore_errors=True)
-    return {"ok": True, "restored": done, "conflicts": conflicts, "reason": ""}
+    return {"ok": True, "restored": done, "conflicts": conflicts, "reason": "", "mismatches": mismatches}
 
 
 def _real_subdirs(d: Path) -> list[Path]:
