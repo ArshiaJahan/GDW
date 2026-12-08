@@ -28,6 +28,7 @@ log = logging.getLogger(__name__)
 # decisions, pins and other sessions' records. The agent never reads or writes these.
 DATA_PRIVATE = ("config.toml", "config.toml.bak", "gamedevworkstation.db", "gamedevworkstation.db-shm",
                 "gamedevworkstation.db-wal", "traces.sqlite3", "taint_writes", "keychain-migration.json",
+                "config.toml.pre-overrides.bak",  # a full copy of config.toml, kept once; must be as private as config.toml
                 "migration.json", "mcp_pins.json", "mcp_pins.json.bak", "approval_decisions.jsonl",
                 "egress-log.jsonl", "sessions", "jobs", "subagents", "assistant", "repo_trust.json", "honeytokens",
                 "journal", "dev-keys.json", "kill_switch.json", "tool_policy.toml", "sandbox", "keys.json")
@@ -188,6 +189,10 @@ def prepare(app: Any, sid: str | None, cwd: Path | str, *, providers: tuple[str,
         deny += [str(x) for x in scfg.get("extra_deny_read") or []]
         # GDW's own data (keys file, tokens, approvals DB) is never readable or writable from inside.
         deny_data = [str(data_dir() / n) for n in DATA_PRIVATE]
+        # Any config.toml* / *.db* sibling (future backup or sqlite side file) is as private as the originals,
+        # so a new name can't slip past the list above the way config.toml.pre-overrides.bak once did.
+        deny_data += [str(p) for pat in ("config.toml*", "gamedevworkstation.db*", "traces.sqlite3*")
+                      for p in data_dir().glob(pat)]
         # ... and the default data folders (this app's and the old name's) when GDW_HOME points elsewhere.
         deny_data += [str(d) for d in _default_data_dirs() if os.path.realpath(d) != os.path.realpath(data_dir())]
         deny_data += [str(d) for d in {logs_dir(), Path.home() / "Library" / "Logs" / "GameDevWorkstation"}]

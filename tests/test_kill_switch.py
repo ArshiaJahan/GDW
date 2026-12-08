@@ -390,3 +390,54 @@ async def test_kill_session_ignores_detached_processes_older_than_its_agents_and
         assert old not in res["killed"] and alive(old)
     finally:
         _reap(old, new)
+
+
+async def test_kill_session_revokes_egress_credentials(app):
+    """Round 3: ending a session must revoke its broker placeholders and proxy login (the GUIDE promises it).
+    Before the fix nothing called agent_launch.end_session, so placeholders stayed live for their full TTL."""
+    revoked: list[str] = []
+
+    class FakeProxy:
+        def end_session(self, sid):  # what agent_launch.end_session calls
+            revoked.append(sid)
+
+    app.egress_proxy = FakeProxy()
+    s = app.store.create()
+    await ks.kill_session(app, s["id"], "test")
+    assert revoked == [s["id"]]
+
+
+# --- r3: a NESTED daemon whose parent is still alive at the first scan (so it is not yet ppid==1) ---------------
+
+@darwin_only
+async def test_kill_all_reaps_a_nested_daemon_that_reparents_during_the_halt(app, tmp_path):
+    """Round 3 (white-box): `_escaped` only sees ppid==1 processes. A grandchild whose escaped parent is still
+    alive at scan time is missed; it reparents to launchd only once the halt kills the parent. kill_all now retries
+    the escaped-sweep so the reparented grandchild is reaped instead of surviving the halt."""
+    import subprocess
+    gcf = tmp_path / "gc.pid"
+    # outer: setsid + chdir + shed marker, fork a grandchild that does the same, then outer stays alive (sleep).
+    code = ("import os,sys,time\n"
+            "if os.fork()==0:\n"
+            " os.setsid(); os.chdir('/')\n"
+            " if os.fork()==0:\n"
+            "  os.setsid(); os.chdir('/')\n"
+            f"  open({str(gcf)!r},'w').write(str(os.getpid()))\n"
+            "  time.sleep(40)\n"
+            " else:\n"
+            "  time.sleep(40)\n")  # outer stays alive, so the grandchild is ppid=outer (not 1) at scan time
+    p = subprocess.Popen([sys.executable, "-c", code], cwd="/", env={k: v for k, v in os.environ.items()
+                                                                     if k != ks.MARK_VAR})
+    p.wait()
+    for _ in range(100):
+        if gcf.exists() and gcf.read_text():
+            break
+        await asyncio.sleep(0.05)
+    gc = int(gcf.read_text())
+    try:
+        assert alive(gc)
+        await ks.kill_all(app, "test halt")
+        assert _gone(gc, wait=3.0), "nested daemon survived the global halt"
+    finally:
+        _reap(gc)
+    ks.resume(app)

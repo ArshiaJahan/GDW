@@ -602,6 +602,14 @@ async def kill_session(app, sid: str, reason: str = "") -> dict:
     if mark:  # orphans that appeared or reparented meanwhile: sweep by marker until none is left
         killed, left = await _sweep_marked(mark, killed, left)
     app.__dict__.get(PIDS_KEY, {}).pop(sid, None)
+    # Release the session's egress credentials: proxy login + broker placeholders (and close open tunnels). The
+    # GUIDE promises "ending a session closes its connections"; this is where it actually happens.
+    try:
+        from . import agent_launch
+
+        agent_launch.end_session(app, sid)
+    except Exception:  # noqa: BLE001 — never let credential cleanup block the stop
+        log.warning("kill switch: end_session cleanup failed for %s", sid, exc_info=True)
     _close_span(sid)
     res = {"session": sid, "stopped": bool(stopped), "killed": killed, "left": left, "reason": reason}
     if unsure := sorted(p for p in unsure if p not in set(killed)):
@@ -632,10 +640,15 @@ async def kill_all(app, reason: str = "kill switch") -> dict:
             await _step("subagent.stop", mgr.stop(sub.id))
     groups = await asyncio.to_thread(CHILDREN.terminate_all)
     _, marked_left = await _sweep_marked(None, [], [])  # every marked process of any session / earlier run
-    escaped = await asyncio.to_thread(_escaped)  # detached leftovers that shed the marker
-    if escaped:
+    # Detached leftovers that shed the marker. A nested daemon is only ppid==1 (and so visible to _escaped) once
+    # its parent dies, which happens during the sweeps above; reparenting can lag, so retry until a pass is clean.
+    for _ in range(5):
+        escaped = await asyncio.to_thread(_escaped)
+        if not escaped:
+            break
         _, esc_left = await _sweep({p: start_time(p) for p in escaped})
         marked_left = [*marked_left, *esc_left]
+        await asyncio.sleep(0.1)
     out = {"halted": True, "sessions": results, "groups": groups,
            "left": sorted({p for r in results for p in r["left"]} | set(groups.get("left", [])) | set(marked_left))}
     app.bus.publish("security.halted", {"reason": reason, "sessions": sorted(sids), "left": out["left"]})

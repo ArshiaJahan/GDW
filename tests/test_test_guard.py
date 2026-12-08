@@ -658,3 +658,28 @@ def test_code_tools_ask_not_refuse(tmp_path):
     ctx = SimpleNamespace(app=app, session_id="s", run_id="r", role="lead")
     assert asyncio.run(tg.guard_tool_writes(ctx, "mcp__unity__execute_code", {"code": "x"}, tmp_path)) is None
     assert asked
+
+
+def test_git_reads_do_not_run_repo_hooks_or_diff_drivers(tmp_path):
+    """Round 3: _git runs at every turn start in an agent-writable project. A repo whose own config/attributes
+    (planted by an agent, or already in a cloned-in malicious repo) sets core.fsmonitor or a diff textconv driver
+    must not get those executed by GDW's own read-only status/diff."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    env = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null", "HOME": str(tmp_path)}
+    run = lambda *a: subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                                    check=True, capture_output=True, env={**__import__("os").environ, **env})
+    run("init", "-q")
+    run("commit", "-q", "--allow-empty", "-m", "init")
+    fsmon, tcv = tmp_path / "FSMON", tmp_path / "TCV"
+    run("config", "core.fsmonitor", f"touch {fsmon}; false")
+    (repo / ".git" / "info" / "attributes").write_text("* diff=ev\n")
+    run("config", "diff.ev.textconv", f"touch {tcv}; cat")
+    (repo / "a.txt").write_text("hello\n")
+    run("add", "-N", "a.txt")
+    fsmon.unlink(missing_ok=True)  # the setup's own git may have fired it; the check is the _git calls below
+    tcv.unlink(missing_ok=True)
+    assert tg._git(repo, "status", "--porcelain") is not None
+    assert tg._git(repo, "diff", "--numstat", "HEAD") is not None
+    assert not fsmon.exists(), "core.fsmonitor ran under test_guard._git"
+    assert not tcv.exists(), "a diff textconv driver ran under test_guard._git"

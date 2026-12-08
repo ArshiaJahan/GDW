@@ -1334,7 +1334,9 @@ def _pkg_local_query(args: list[str]) -> bool:
 
 
 _GIT_C_NET_KEYS = ("alias.", "url.", "remote.", "http.", "https.", "credential.", "core.sshcommand", "core.gitproxy",
-                   "core.fsmonitor", "core.hookspath", "protocol.", "include.", "includeif.", "submodule.")
+                   "core.fsmonitor", "core.hookspath", "protocol.", "include.", "includeif.", "submodule.",
+                   # keys whose value is a program git runs: its output can carry injected instructions
+                   "core.pager", "core.editor", "core.askpass", "sequence.editor", "gpg.program", "diff.external")
 
 
 def _git_c_risky(args: list[str]) -> bool:
