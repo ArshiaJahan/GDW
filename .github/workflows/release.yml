@@ -57,7 +57,10 @@ jobs:
     timeout-minutes: 60
     env:
       UV_PYTHON: "3.13"
-      GDW_ALLOW_ADHOC: "1"  # no certificate in CI; first launch needs right-click > Open
+      # Without the signing secrets the app is signed ad-hoc: every version is then a new app to the Keychain,
+      # which asks for access again. With them it's signed like local builds (Apple Development), so it isn't.
+      GDW_ALLOW_ADHOC: "1"
+      HAS_SIGNING_CERT: ${{ secrets.MACOS_CERT_P12 != '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -74,8 +77,42 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+      - name: Load the signing certificate
+        if: env.HAS_SIGNING_CERT == 'true'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          kc="$RUNNER_TEMP/gdw-signing.keychain-db"
+          kp="$(openssl rand -hex 24)"
+          printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/gdw-cert.p12"
+          security create-keychain -p "$kp" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kp" "$kc"
+          security import "$RUNNER_TEMP/gdw-cert.p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/gdw-cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kp" "$kc" >/dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          id="$(security find-identity -v -p codesigning "$kc" | awk 'index($0, "\"Apple Development") { print $2; exit }')"
+          if [ -z "$id" ]; then echo "The certificate has no Apple Development signing identity." >&2; exit 1; fi
+          echo "GDW_SIGN_IDENTITY=$id" >> "$GITHUB_ENV"
+          echo "GDW_ALLOW_ADHOC=" >> "$GITHUB_ENV"  # signed or nothing: never fall back to ad-hoc
+          echo "GDW_SIGNING_KEYCHAIN=$kc" >> "$GITHUB_ENV"
       - name: Build
         run: ./scripts/build_mac.sh
+      - name: Check the signature
+        if: env.HAS_SIGNING_CERT == 'true'
+        run: |
+          set -euo pipefail
+          be=dist/GameDevWorkstation.app/Contents/Resources/backend/gamedevworkstation-backend
+          dr="$(codesign -dr - "$be" 2>&1)"; echo "$dr"
+          grep -q 'certificate leaf\[subject.CN\] = "Apple Development' <<<"$dr"
+          dv="$(codesign -dv dist/GameDevWorkstation.app 2>&1)"
+          grep -q '^Authority=Apple Development' <<<"$dv"
+      - name: Remove the signing keychain
+        if: always() && env.HAS_SIGNING_CERT == 'true'
+        run: security delete-keychain "$RUNNER_TEMP/gdw-signing.keychain-db" || true
       - name: Package
         run: |
           v="${{ needs.plan.outputs.version }}"
