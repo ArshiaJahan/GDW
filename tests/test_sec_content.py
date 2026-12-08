@@ -302,8 +302,9 @@ def test_backend_takes_the_token_from_the_environment_and_drops_it(monkeypatch):
         def __init__(self, config):
             pass
 
-        async def serve(self):
-            seen["env_after"] = os.environ.get("GDW_TOKEN")
+        async def serve(self, sockets=None):
+            if sockets is None:  # the API server (the MCP-only one is started with its own socket)
+                seen["env_after"] = os.environ.get("GDW_TOKEN")
 
     monkeypatch.setattr(services, "fix_path", lambda: None)
     monkeypatch.setattr(entry, "_setup_logging", lambda: None)
@@ -319,3 +320,11 @@ def test_backend_takes_the_token_from_the_environment_and_drops_it(monkeypatch):
     with pytest.raises(SystemExit):
         entry.main()
     assert seen["token"] == "dev-flag"
+    import io
+    monkeypatch.setattr(sys, "stdin", io.StringIO("from-pipe-456\n"))
+    monkeypatch.setattr(os, "dup2", lambda a, b: None)
+    monkeypatch.setattr(sys, "argv", ["gamedevworkstation", "--port", "1", "--no-browser", "--token-stdin"])
+    seen.clear()
+    with pytest.raises(SystemExit):
+        entry.main()
+    assert seen["token"] == "from-pipe-456"
