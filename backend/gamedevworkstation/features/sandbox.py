@@ -306,6 +306,11 @@ def build_profile(
         sub = r"(/+(\./+)*(modules/+.+|worktrees/+[^/]+))?(/+\.)*/+"
         L.append(f"(deny file-write* (regex {_q('^' + g + sub + '(hooks|info)(/.*)?$')}) "
                  f"(regex {_q('^' + g + sub + 'config(\\.worktree)?$')}))")
+        # The `.git` entry itself can't be renamed, removed or rewritten: `mv .git x` then a fresh `.git` gitfile
+        # (or rewriting a linked worktree's `.git` file in place) would point git at a dir whose config/hooks the
+        # agent controls, and the backend's own git would run them. Only the top-level .git of each root is pinned;
+        # a nested `git init`/`worktree add` elsewhere is unaffected.
+        L.append(f"(deny file-write-unlink file-write-create file-write-data (regex {_q('^' + g + '/*$')}))")
     if hide_home:
         keep = [proj, *_dedupe(w_dirs), *w_files, *[_canon(Path(home_c) / k) for k in HOME_KEEP],
                 *[_canon(k) for k in home_keep]]

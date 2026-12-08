@@ -90,3 +90,16 @@ def test_config_writes_through_variables_options_and_git_ask(cmd, tmp_path):
 def test_ordinary_writes_do_not_ask(cmd, tmp_path):
     (tmp_path / "src").mkdir()
     assert guardrails.agent_config_write("Bash", {"command": cmd}, tmp_path) is None, cmd
+
+
+@pytest.mark.parametrize("cmd,risky", [
+    ("git -c core.pager=evil log", True),       # round 3: pager runs a program git launches
+    ("git -c core.editor=evil commit", True),
+    ("git -c sequence.editor=evil rebase", True),
+    ("git -c gpg.program=evil log --show-signature", True),
+    ("git -c user.name=x log", False),          # benign settings still not network/untrusted
+    ("git log", False),
+])
+def test_git_c_program_running_keys_count_as_network(cmd, risky):
+    import shlex
+    assert taint._git_c_risky(shlex.split(cmd)[1:]) is risky, cmd

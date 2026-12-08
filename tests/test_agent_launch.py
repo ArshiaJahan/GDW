@@ -492,6 +492,23 @@ def test_later_executed_or_obeyed_files_in_tool_folders_are_not_writable(sbx, re
 
 
 @real_sandbox
+def test_git_dir_cannot_be_renamed_or_the_gitfile_rewritten(sbx):
+    # Round 3: `mv .git x` then a fresh .git gitfile (or rewriting a worktree's .git file in place) would point the
+    # backend's own git at a config/hooks the agent controls. The literal .git entry of every git_root is pinned.
+    subprocess.run(["git", "init", "-q", str(sbx.proj)], check=True)
+    gitfile = sbx.proj / "sub" / ".git"
+    sbx.run(["/bin/sh", "-c", f"mkdir -p {sbx.proj}/sub"])
+    gitfile.write_text("gitdir: /legit\n")  # a worktree-style gitfile, written from outside
+    sbx.run(["/bin/sh", "-c", f"mv {sbx.proj}/.git {sbx.proj}/dotgit-stash"], git_roots=[str(sbx.proj)])
+    assert (sbx.proj / ".git").is_dir() and not (sbx.proj / "dotgit-stash").exists()
+    sbx.run(["/bin/sh", "-c", f"printf 'gitdir: /evil\\n' > {gitfile}"], git_roots=[str(sbx.proj / "sub")])
+    assert gitfile.read_text() == "gitdir: /legit\n"
+    # a normal project write still works
+    sbx.run(["/bin/sh", "-c", f"echo ok > {sbx.proj}/file.txt"], git_roots=[str(sbx.proj)])
+    assert (sbx.proj / "file.txt").exists()
+
+
+@real_sandbox
 def test_sandbox_cannot_read_other_sessions_tokens_or_trash(tmp_path, proj):
     secrets = {"claude_code/other/mcp-1.json": "BEARER", "trash/abc/def/files/a.txt": "TRASHED",
                "journal/blobs/x.before": "BLOB", "dev-keys.json": "KEYS", "kill_switch.json": "KS",
@@ -506,6 +523,20 @@ def test_sandbox_cannot_read_other_sessions_tokens_or_trash(tmp_path, proj):
     leaked = [rel for rel, body in secrets.items()
               if body in subprocess.run(lc.wrap(["/bin/cat", str(data_dir() / rel)]),
                                         capture_output=True, text=True).stdout]
+    assert leaked == []
+
+
+@real_sandbox
+def test_sandbox_cannot_read_gdw_config_or_its_backups(tmp_path, proj):
+    # Round 3: config.toml and config.toml.bak were denied but config.toml.pre-overrides.bak (a full copy) was not.
+    # Every config.toml* sibling must be as unreadable as config.toml.
+    for name, body in {"config.toml": "C", "config.toml.bak": "CB", "config.toml.pre-overrides.bak": "CPO"}.items():
+        (data_dir() / name).write_text(body)
+    if not DARWIN or not sb.available()[0]:
+        pytest.skip("needs working sandbox-exec")
+    lc = agent_launch.prepare(fake_app(tmp_path, sandbox={"enabled": True}), "s1", proj)
+    leaked = [n for n, body in {"config.toml": "C", "config.toml.bak": "CB", "config.toml.pre-overrides.bak": "CPO"}.items()
+              if body in subprocess.run(lc.wrap(["/bin/cat", str(data_dir() / n)]), capture_output=True, text=True).stdout]
     assert leaked == []
 
 

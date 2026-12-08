@@ -1455,12 +1455,22 @@ def _read(p: Path) -> str | None:
     return None
 
 
+# A repo's own config/attributes must never turn a read-only status/diff into running a program: fsmonitor and
+# hooks off, no external/textconv diff drivers. This runs at every turn start, in a project the agent (and, with
+# the sandbox off, a cloned-in malicious .git/config) can write.
+_GIT_SAFE = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.sshCommand=",
+             "-c", "safe.bareRepository=explicit")
+_GIT_DIFF_SAFE = ("--no-ext-diff", "--no-textconv")
+
+
 def _git(root: Path, *args: str, timeout: float = 20) -> str | None:
-    """Read-only git only (status, show, rev-parse, ls-files)."""
+    """Read-only git only (status, show, rev-parse, ls-files, diff), with repo hooks/drivers neutralised."""
     if args[0] not in ("status", "show", "rev-parse", "ls-files", "diff"):
         raise ValueError("test_guard runs read-only git commands only")
+    extra = _GIT_DIFF_SAFE if args[0] == "diff" else ()
     try:
-        r = subprocess.run(["git", "-C", str(root), "--no-optional-locks", *args], capture_output=True, text=True,
+        r = subprocess.run(["git", "-C", str(root), "--no-optional-locks", *_GIT_SAFE, args[0], *extra, *args[1:]],
+                           capture_output=True, text=True,
                            timeout=timeout, encoding="utf-8", errors="replace")
     except (OSError, subprocess.SubprocessError):
         return None

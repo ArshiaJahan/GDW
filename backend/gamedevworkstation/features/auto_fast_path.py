@@ -73,9 +73,11 @@ _SYS_BIN_DIRS = {"/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"}
 _ASSIGN_RE = re.compile(r"[A-Za-z_]\w*(\[[^\]]*\])?\+?=")
 _GLOB_CH = "*?["
 _SUFFIX_RE = re.compile(r"[A-Za-z0-9_.~-]*")
-_OPS = ["&>>", "<<<", "<<-", "&>", "&&", "||", "|&", ";;", ";&", ">>", ">|", ">&", "<&", "<>", "<<", ";", "&", "|",
-        "<", ">", "(", ")"]
-_REDIRECT_OPS = {">", ">>", ">|", "&>", "&>>", "<>", ">&", "<&", "<", "<<<", "<<", "<<-"}
+# zsh clobber-override forms `>!` `>>!` `&>!` `&>>!` must be listed before their non-`!` prefixes (the lexer picks
+# the first op that matches at a position), so the `!` is part of the operator and not demoted to a word.
+_OPS = ["&>>!", "&>>", "&>!", "<<<", "<<-", "&>", "&&", "||", "|&", ";;", ";&", ">>!", ">>", ">|", ">!", ">&", "<&",
+        "<>", "<<", ";", "&", "|", "<", ">", "(", ")"]
+_REDIRECT_OPS = {">", ">>", ">|", ">!", ">>!", "&>", "&>>", "&>!", "&>>!", "<>", ">&", "<&", "<", "<<<", "<<", "<<-"}
 _SEP_OPS = {";", "&&", "||", "|", "\n"}
 _OK_SEPS = {";", "&&", "|", "\n"}  # `||` is never fast-pathed
 _MAX_TREE = 5000  # entries examined when proving a directory holds no symlink
@@ -181,7 +183,9 @@ def _lex(cmd: str) -> list:
                     nx = cmd[j + 1] if j + 1 < n else ""
                     if nx in ("(", "{", "["):
                         raise _Reject("expansion")
-                    if nx and (nx.isalnum() or nx in "_?$!@*#-"):
+                    # `~=^+` after `$` are zsh parameter-expansion flags ($~var glob, $=var word-split, $^var,
+                    # $+var): the word still expands, so it must be treated as an expansion, not a literal.
+                    if nx and (nx.isalnum() or nx in "_?$!@*#-~=^+"):
                         exp = True
                 buf.append(d)
                 j += 1
@@ -191,7 +195,7 @@ def _lex(cmd: str) -> list:
             nx = cmd[i + 1] if i + 1 < n else ""
             if nx in ("(", "{", "[", "'", '"'):
                 raise _Reject("expansion")
-            if nx and (nx.isalnum() or nx in "_?$!@*#-"):
+            if nx and (nx.isalnum() or nx in "_?$!@*#-~=^+"):  # incl. zsh $~ $= $^ $+ expansion flags
                 exp = True
             buf.append(c)
             has = True
@@ -351,10 +355,12 @@ def _strip_redirects(toks: list, ctx: _Ctx):
             continue
         op = str(t)
         nxt = toks[i + 1] if i + 1 < len(toks) else None
-        if op in (">", ">>", ">|", "&>", "&>>"):
+        if op in (">", ">>", ">|", ">!", ">>!", "&>", "&>>", "&>!", "&>>!"):
             if not isinstance(nxt, W):
                 raise _Reject("redirect")
             if str(nxt) != "/dev/null":
+                # Only plain `>`/`>>` to a project file is a fast-pathable in-project write. Clobber-override
+                # (`>|`, `>!`, `>>!`) and combined stdout+stderr (`&>`) to a real file defer to the classifier.
                 if op not in (">", ">>"):
                     raise _Reject("redirect")
                 files += ctx.safe_paths(nxt)
