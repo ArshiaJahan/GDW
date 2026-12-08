@@ -269,7 +269,9 @@ def test_include_library(app, proj):
 def test_git_dir_never_touched(app, proj):
     subprocess.run(["git", "init", "-q"], cwd=proj, check=True)
     subprocess.run(["git", "add", "-A"], cwd=proj, check=True)
-    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"], cwd=proj, check=True)
+    # no background auto-maintenance: it creates and removes objects/maintenance.lock while the tree is read
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+                    "commit", "-qm", "i"], cwd=proj, check=True)
     (proj / "dirty.txt").write_text("d")
     git_before = {k: v for k, v in tree(proj / ".git").items()}
     stat_before = {k: os.stat(proj / ".git" / k).st_mtime_ns for k, v in git_before.items() if v[0] == "f"}
