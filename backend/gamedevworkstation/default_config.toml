@@ -256,6 +256,8 @@ max_file_mb = 8192                  # largest single file an agent can write; it
 [egress_proxy]
 enabled = false                     # agent traffic goes through a local proxy: model APIs and ComfyUI pass, every other host asks once per session; private and cloud-metadata addresses are always refused
 broker = true                       # with the proxy: agents get short-lived placeholder API keys, the proxy adds the real key per request
+broker_server_tools = ["web_search"] # provider-side tools agents may turn on through the broker; web_fetch and remote MCP servers stay off unless listed
+broker_extra_paths = []             # API paths the broker forwards besides the model calls (e.g. ["/v1/files"])
 ask_timeout_s = 120                 # an unanswered host card is refused after this long
 extra_allow = []                    # hosts that never ask, e.g. ["api.example.com", "*.example.org"]
 extra_deny = []                     # hosts that are always refused

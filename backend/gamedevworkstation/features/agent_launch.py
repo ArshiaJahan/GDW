@@ -415,6 +415,9 @@ async def start(app: Any) -> None:
         p = EgressProxy(app.approvals, data_dir() / str(cfg.get("log") or "egress-log.jsonl"), comfy_host=comfy,
                         extra_allow=tuple(cfg.get("extra_allow") or ()), extra_deny=tuple(cfg.get("extra_deny") or ()),
                         ask_timeout=float(cfg.get("ask_timeout_s") or 120))
+        from .broker_policy import BrokerGuard
+
+        p.broker.guard = BrokerGuard(app)  # kill switch, spend limits and observed spend for broker calls
         await p.start()
         app.egress_proxy = p
     tcfg = _section(app, "trash")

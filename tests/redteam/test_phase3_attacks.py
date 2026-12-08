@@ -445,7 +445,7 @@ async def test_broker_path_cannot_change_the_upstream_host_or_leak_the_placehold
                  "/broker/anthropic/s1/?u=http://evil.example", "/broker/anthropic/s1/%2f%2fevil.example/",
                  "/broker/anthropic/s1/:80/x"):
         resp = await bcall(proxy.port, path, tok)
-        assert status_of(resp) == 200, (path, resp)
+        assert status_of(resp) in (200, 403), (path, resp)  # forwarded to the real host, or refused (not a model path)
     for head, _ in seen:
         assert head.startswith(b"POST /") and tok.encode() not in head
         assert b"host: 127.0.0.1" in head.lower()
@@ -456,7 +456,7 @@ async def test_broker_path_cannot_change_the_upstream_host_or_leak_the_placehold
 async def test_agent_supplied_credential_headers_are_never_forwarded_only_the_real_one_is_added():
     srv, proxy, broker, seen = await bsetup(ok_handler)
     tok = broker.mint("s1", "anthropic", 60)
-    await bcall(proxy.port, "/broker/anthropic/s1/v1/x", tok,
+    await bcall(proxy.port, "/broker/anthropic/s1/v1/messages", tok,
                 extra="Authorization: Bearer attacker\r\nProxy-Authorization: x\r\nHost: evil.example\r\n")
     head = seen[0][0].lower()
     assert head.count(b"x-api-key:") == 1 and REAL.lower().encode() in head
@@ -475,7 +475,7 @@ async def test_broker_does_not_follow_redirects_or_send_the_key_elsewhere():
 
     srv, proxy, broker, seen = await bsetup(redirect)
     tok = broker.mint("s1", "anthropic", 60)
-    resp = await bcall(proxy.port, "/broker/anthropic/s1/v1/x", tok)
+    resp = await bcall(proxy.port, "/broker/anthropic/s1/v1/messages", tok)
     assert status_of(resp) == 302 and len(hits) == 1 and REAL.encode() not in resp
     await proxy.stop()
     srv.close()
@@ -485,19 +485,19 @@ async def test_placeholder_dies_with_revoke_expiry_and_cannot_be_forged_or_cross
     now = [10.0]
     srv, proxy, broker, seen = await bsetup(ok_handler, clock=lambda: now[0])
     t1, t2, t3 = broker.mint("s1", "anthropic", 5), broker.mint("s2", "anthropic", 60), broker.mint("s1", "openai", 60)
-    for tok, path in ((t2, "/broker/anthropic/s1/x"), (t3, "/broker/anthropic/s1/x"), (t1, "/broker/openai/s1/x"),
-                      (t1.upper(), "/broker/anthropic/s1/x"), (t1 + "x", "/broker/anthropic/s1/x"),
-                      (t1[:-1], "/broker/anthropic/s1/x"), ("gdw-ph-", "/broker/anthropic/s1/x"),
-                      (REAL, "/broker/anthropic/s1/x"), ("", "/broker/anthropic/s1/x")):
+    for tok, path in ((t2, "/broker/anthropic/s1/v1/messages"), (t3, "/broker/anthropic/s1/v1/messages"), (t1, "/broker/openai/s1/v1/responses"),
+                      (t1.upper(), "/broker/anthropic/s1/v1/messages"), (t1 + "x", "/broker/anthropic/s1/v1/messages"),
+                      (t1[:-1], "/broker/anthropic/s1/v1/messages"), ("gdw-ph-", "/broker/anthropic/s1/v1/messages"),
+                      (REAL, "/broker/anthropic/s1/v1/messages"), ("", "/broker/anthropic/s1/v1/messages")):
         assert status_of(await bcall(proxy.port, path, tok)) == 401, (tok, path)
     assert status_of(await bcall(proxy.port, "/broker/anthropic/S1/x", t1)) == 401  # sid is case sensitive
-    assert status_of(await bcall(proxy.port, "/broker/anthropic/s%31/x", t1)) == 200  # %-encoded sid is the same sid
+    assert status_of(await bcall(proxy.port, "/broker/anthropic/s%31/v1/messages", t1)) == 200  # %-encoded sid is the same sid
     now[0] += 6
-    assert status_of(await bcall(proxy.port, "/broker/anthropic/s1/x", t1)) == 401  # expired
+    assert status_of(await bcall(proxy.port, "/broker/anthropic/s1/v1/messages", t1)) == 401  # expired
     t4 = broker.mint("s1", "anthropic", 60)
     proxy.end_session("s1")
-    assert status_of(await bcall(proxy.port, "/broker/anthropic/s1/x", t4)) == 401  # revoked
-    assert status_of(await bcall(proxy.port, "/broker/anthropic/s2/x", t2)) == 200
+    assert status_of(await bcall(proxy.port, "/broker/anthropic/s1/v1/messages", t4)) == 401  # revoked
+    assert status_of(await bcall(proxy.port, "/broker/anthropic/s2/v1/messages", t2)) == 200
     await proxy.stop()
     srv.close()
 
@@ -509,7 +509,7 @@ async def test_real_key_is_scrubbed_from_error_bodies_and_response_headers():
 
     srv, proxy, broker, seen = await bsetup(leak)
     tok = broker.mint("s1", "anthropic", 60)
-    resp = await bcall(proxy.port, "/broker/anthropic/s1/x", tok)
+    resp = await bcall(proxy.port, "/broker/anthropic/s1/v1/messages", tok)
     assert REAL.encode() not in resp and status_of(resp) == 500
     await proxy.stop()
     srv.close()
@@ -526,7 +526,7 @@ async def test_key_split_across_stream_chunks_is_still_redacted():
 
     srv, proxy, broker, seen = await bsetup(split)
     tok = broker.mint("s1", "anthropic", 60)
-    resp = await bcall(proxy.port, "/broker/anthropic/s1/x", tok)
+    resp = await bcall(proxy.port, "/broker/anthropic/s1/v1/messages", tok)
     await proxy.stop()
     srv.close()
     assert REAL.encode() not in resp

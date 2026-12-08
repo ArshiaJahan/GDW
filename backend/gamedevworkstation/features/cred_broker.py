@@ -12,6 +12,7 @@ import base64
 import bisect
 import functools
 import hmac
+import json
 import zlib
 import re
 import secrets
@@ -163,6 +164,7 @@ class CredBroker:
         self._tokens: dict[str, tuple[str, str, str, float, float]] = {}
         self.port = 0  # set by the proxy that serves the routes
         self._client = None
+        self.guard = None  # broker_policy.BrokerGuard: kill switch, spend limits, observed spend (set by agent_launch)
 
     # --- tokens -------------------------------------------------------------------------------------------
     def mint(self, sid: str, provider: str, ttl: float = DEFAULT_TTL_S, profile: str = "default") -> str:
@@ -258,6 +260,22 @@ class CredBroker:
         and raises BrokerError before anything has been written."""
         provider, sid, rest = self.parse_route(target)
         profile = self._check(self._presented(headers), sid, provider)
+        from . import broker_policy as bp
+
+        g = self.guard
+        if not bp.path_allowed(provider, rest, g.extra_paths() if g is not None else ()):
+            raise BrokerError(403, f"This API path ({rest.split('?', 1)[0][:120]}) isn't allowed through "
+                                   "GameDevWorkstation's key broker.")
+        if why := bp.body_refusal(provider, rest, body, g.server_tools() if g is not None else bp.DEFAULT_SERVER_TOOLS):
+            raise BrokerError(403, why)
+        if g is not None and (r := g.refusal(sid, provider)) is not None:
+            raise BrokerError(*r)
+        sniff = bp.UsageSniffer()
+        req_model = ""
+        try:
+            req_model = str((json.loads(body) or {}).get("model") or "") if body[:1] == b"{" else ""
+        except (ValueError, AttributeError, UnicodeDecodeError):
+            pass
         key = self._lookup(provider, profile)
         if not key:
             raise BrokerError(502, "No key is configured for this provider.")
@@ -321,6 +339,8 @@ class CredBroker:
             try:
                 while True:
                     if chunk:
+                        if g is not None:
+                            sniff.feed(chunk)
                         out, tail = self._scrub_stream(tail + chunk, rx, hold)
                         if out:
                             writer.write(out)
@@ -335,6 +355,12 @@ class CredBroker:
             if tail:
                 writer.write(tail)
                 await writer.drain()
+            if g is not None:
+                model, used = sniff.result()
+                try:
+                    g.record(sid, provider, model or req_model, used)
+                except Exception:  # noqa: BLE001 — metering must never break the response
+                    pass
             return resp.status_code, "ok"
         finally:
             await resp.aclose()

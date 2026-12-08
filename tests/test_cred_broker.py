@@ -97,16 +97,16 @@ async def test_missing_wrong_session_provider_and_revoked_refused():
     srv, proxy, broker, seen = await setup()
     t1 = broker.mint("s1", "anthropic", 60)
     t2 = broker.mint("s2", "anthropic", 60)
-    assert b" 401 " in await call(proxy.port, "/broker/anthropic/s1/v1/x", None)
-    assert b" 401 " in await call(proxy.port, "/broker/anthropic/s1/v1/x", "gdw-ph-guess")
-    assert b" 401 " in await call(proxy.port, "/broker/anthropic/s1/v1/x", t2)  # s2's token on s1's route
-    assert b" 401 " in await call(proxy.port, "/broker/openai/s1/v1/x", t1)  # wrong provider
-    assert b" 401 " in await call(proxy.port, "/broker/anthropic/s1/v1/x", REAL)  # the real key is not a credential
+    assert b" 401 " in await call(proxy.port, "/broker/anthropic/s1/v1/messages", None)
+    assert b" 401 " in await call(proxy.port, "/broker/anthropic/s1/v1/messages", "gdw-ph-guess")
+    assert b" 401 " in await call(proxy.port, "/broker/anthropic/s1/v1/messages", t2)  # s2's token on s1's route
+    assert b" 401 " in await call(proxy.port, "/broker/openai/s1/v1/responses", t1)  # wrong provider
+    assert b" 401 " in await call(proxy.port, "/broker/anthropic/s1/v1/messages", REAL)  # the real key is not a credential
     assert not seen
-    assert b" 200 " in await call(proxy.port, "/broker/anthropic/s1/v1/x", t1)
+    assert b" 200 " in await call(proxy.port, "/broker/anthropic/s1/v1/messages", t1)
     proxy.end_session("s1")
-    assert b" 401 " in await call(proxy.port, "/broker/anthropic/s1/v1/x", t1)
-    assert b" 200 " in await call(proxy.port, "/broker/anthropic/s2/v1/x", t2)
+    assert b" 401 " in await call(proxy.port, "/broker/anthropic/s1/v1/messages", t1)
+    assert b" 200 " in await call(proxy.port, "/broker/anthropic/s2/v1/messages", t2)
     await proxy.stop()
     srv.close()
 
@@ -115,9 +115,9 @@ async def test_expired_token_refused():
     now = [100.0]
     srv, proxy, broker, seen = await setup(clock=lambda: now[0])
     t = broker.mint("s1", "anthropic", 30)
-    assert b" 200 " in await call(proxy.port, "/broker/anthropic/s1/v1/x", t)
+    assert b" 200 " in await call(proxy.port, "/broker/anthropic/s1/v1/messages", t)
     now[0] += 31
-    assert b" 401 " in await call(proxy.port, "/broker/anthropic/s1/v1/x", t)
+    assert b" 401 " in await call(proxy.port, "/broker/anthropic/s1/v1/messages", t)
     await proxy.stop()
     srv.close()
 
@@ -125,7 +125,7 @@ async def test_expired_token_refused():
 async def test_upstream_error_body_scrubbed():
     srv, proxy, broker, seen = await setup("error")
     t = broker.mint("s1", "anthropic", 60)
-    out = await call(proxy.port, "/broker/anthropic/s1/v1/x", t)
+    out = await call(proxy.port, "/broker/anthropic/s1/v1/messages", t)
     assert b" 401 " in out and REAL.encode() not in out and b"[redacted]" in out
     await proxy.stop()
     srv.close()
@@ -134,7 +134,7 @@ async def test_upstream_error_body_scrubbed():
 async def test_no_key_configured_fails_closed():
     srv, proxy, broker, seen = await setup(lookup=lambda p, prof: None)
     t = broker.mint("s1", "anthropic", 60)
-    assert b" 502 " in await call(proxy.port, "/broker/anthropic/s1/v1/x", t)
+    assert b" 502 " in await call(proxy.port, "/broker/anthropic/s1/v1/messages", t)
     assert not seen
     await proxy.stop()
     srv.close()
@@ -196,7 +196,7 @@ async def test_key_split_across_chunks_is_redacted_and_head_of_stream_not_delaye
     proxy = EgressProxy(None, broker=broker)
     await proxy.start()
     t = broker.mint("s1", "anthropic", 60)
-    out = await call(proxy.port, "/broker/anthropic/s1/x", t)
+    out = await call(proxy.port, "/broker/anthropic/s1/v1/messages", t)
     assert REAL.encode() not in out and REAL[:half].encode() not in out
     assert b"[redacted]tail" in out and b"A" * 200 in out
     await proxy.stop()
@@ -296,7 +296,7 @@ async def test_body_gzipped_despite_identity_is_decoded_and_scrubbed():
     broker = CredBroker(key_lookup=lambda p, prof: REAL, upstreams={"anthropic": f"http://127.0.0.1:{port}"})
     proxy = EgressProxy(None, broker=broker)
     await proxy.start()
-    out = await call(proxy.port, "/broker/anthropic/s1/x", broker.mint("s1", "anthropic", 60))
+    out = await call(proxy.port, "/broker/anthropic/s1/v1/messages", broker.mint("s1", "anthropic", 60))
     assert b'{"echo":"[redacted]"}' in out and b"content-encoding" not in out.lower()
     await proxy.stop()
     up.close()
@@ -322,7 +322,7 @@ async def _serve_raw(response: bytes):
 async def _raw_call(response: bytes) -> bytes:
     up, proxy, broker = await _serve_raw(response)
     try:
-        return await call(proxy.port, "/broker/anthropic/s1/x", broker.mint("s1", "anthropic", 60))
+        return await call(proxy.port, "/broker/anthropic/s1/v1/messages", broker.mint("s1", "anthropic", 60))
     finally:
         await proxy.stop()
         up.close()

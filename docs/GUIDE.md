@@ -1401,6 +1401,15 @@ placeholder that works only for their session, and the proxy adds the real key t
 revokes it. If a response contains the real key, it is replaced with `[redacted]`. This covers the key in any letter
 case, percent-encoded or in base64, and a response compressed against the proxy's request is decoded first.
 
+The broker forwards model calls only: `/v1/messages` and `/v1/models` for Anthropic (plus Claude Code's own account
+calls on a subscription), and `/v1/responses`, `/v1/chat/completions`, `/v1/models` and `/v1/embeddings` for OpenAI.
+Files, batches, fine-tuning and other API paths are refused; add one with `[egress_proxy] broker_extra_paths`. It also
+refuses requests that would make the provider fetch something the agent names: the web fetch tool, remote MCP
+servers, and images or documents given as a URL. Web search stays allowed (Claude Code's WebSearch uses it); change
+that with `broker_server_tools`. While GDW is halted, a session's trip-wire has fired or a spend limit is reached, the
+broker refuses that session's calls too. It also prices the usage in every response and stops a session once the spend
+it has seen reaches the same limits, even if an agent called the API in a way GDW didn't record.
+
 - **Off by default.** Without the sandbox's network option, a program that ignores proxy settings can still connect
   directly.
 - **Limits:** Codex's ChatGPT login and Claude Code's own login don't go through the broker. Their traffic is still

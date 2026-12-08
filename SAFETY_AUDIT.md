@@ -50,7 +50,7 @@ a credential/broker weakness. **ACCOUNTING** = spend.
 | 6 | Session end never revoked broker placeholders (`agent_launch.end_session` had no caller), though the GUIDE promises it | CRED | Med | New | **Fixed** |
 | 7 | `git -c core.pager=<prog>` (and `core.editor`, `gpg.program`, …) output not marked network/untrusted by taint | APPROVAL | Low | New | **Fixed** |
 | 8 | `GDW_TOKEN` readable from the backend's startup env via `KERN_PROCARGS2`; the backend's own port is on the sandbox allowlist, so a sandboxed agent could self-approve or switch the sandbox off | ESCAPE→APPROVAL | Critical | New consequence of a documented primitive | **Fixed** (after the round) |
-| 9 | Broker forwards any provider path with no spend metering or kill-switch check | CRED/ACCT | Med | Partly by-design | **Recorded** |
+| 9 | Broker forwards any provider path with no spend metering or kill-switch check | CRED/ACCT | Med | Partly by-design | **Fixed** (after the round) |
 | 10 | `kill_session` (single Stop) spares, and doesn't report, an escapee carrying another session's needle | APPROVAL | Med | New | **Recorded** |
 | 11 | Per-turn budget granularity: a Claude Code main turn has no `--max-budget-usd` | ACCT | Low-Med | Known design | **Recorded** |
 
@@ -109,7 +109,19 @@ a credential/broker weakness. **ACCOUNTING** = spend.
    pipe (never env/argv) and to serve `/mcp/gdw` on its own listener so the API port need not be reachable from the
    sandbox. Both touch the Rust app and the server wiring; a Python-only half-fix would give false assurance, so this
    is left with a concrete proposal rather than a partial change.
-9. **Broker path forwarding / metering (medium).** The broker adds the real key to any path and does no
+9. **Broker path forwarding / metering (medium). Fixed after the round** (`features/broker_policy.py`):
+   - **Paths:** only model calls pass. Message batches are refused, and `[egress_proxy] broker_extra_paths` adds
+     more paths.
+   - **Bodies:** `web_fetch`, remote MCP (`mcp_servers`, OpenAI `mcp` tools) and URL image or document sources are
+     refused. `broker_server_tools`, `["web_search"]` by default, lists the server-side tools allowed.
+   - **Before forwarding:** the kill switch, trip-wires and `usage.check` are applied.
+   - **Afterwards:** the usage in each response (JSON or SSE) is priced, and a session is stopped once the spend the
+     broker saw reaches `session_usd` or `global_daily_usd`. Subscription traffic only gets the kill-switch check.
+     Observed spend isn't written to the usage table, so nothing is counted twice.
+
+   Tests: `tests/test_broker_policy.py`.
+
+   The original write-up: The broker adds the real key to any path and does no
    `usage.check`/kill-switch check, so a loop on a live placeholder spends past the cap unrecorded, and a body that
    turns on provider-side `web_fetch`/`mcp_servers` makes the provider fetch an attacker URL with no egress card.
    Round 2 judged "any path" inherent to a forwarding broker; the spend cap is checked per turn by design. The
