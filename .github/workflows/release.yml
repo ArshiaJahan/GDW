@@ -108,7 +108,7 @@ jobs:
           be=dist/GameDevWorkstation.app/Contents/Resources/backend/gamedevworkstation-backend
           dr="$(codesign -dr - "$be" 2>&1)"; echo "$dr"
           grep -q 'certificate leaf\[subject.CN\] = "Apple Development' <<<"$dr"
-          dv="$(codesign -dv dist/GameDevWorkstation.app 2>&1)"
+          dv="$(codesign -dvv dist/GameDevWorkstation.app 2>&1)"  # Authority lines need -vv
           grep -q '^Authority=Apple Development' <<<"$dv"
       - name: Remove the signing keychain
         if: always() && env.HAS_SIGNING_CERT == 'true'
