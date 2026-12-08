@@ -501,7 +501,8 @@ def _writes(sid: str) -> set[str]:
         f = _persist_file(sid)
         try:
             if f and f.exists():
-                _WRITES.setdefault(sid, set()).update(str(x) for x in json.loads(f.read_text(encoding="utf-8")))
+                _WRITES.setdefault(sid, set()).update(str(x) for x in json.loads(f.read_text(encoding="utf-8"))
+                                                      if not _is_device(str(x)))  # older files may list /dev/null
         except (OSError, ValueError):
             pass
     return _WRITES.setdefault(sid, set())
@@ -523,7 +524,7 @@ def _save_writes(sid: str) -> None:
 
 def tainted_writes(sid: str) -> list[str]:
     """Paths written while a turn was tainted and not yet reviewed (the frontend's "Reviewed" list)."""
-    return sorted(_writes(sid))
+    return sorted(x for x in _writes(sid) if not _is_device(x))
 
 
 def clear_tainted_writes(sid: str, paths: list[str] | None = None) -> int:
@@ -535,7 +536,13 @@ def clear_tainted_writes(sid: str, paths: list[str] | None = None) -> int:
     return len(drop)
 
 
+def _is_device(p: str) -> bool:
+    """/dev/null, /dev/stdout ...: never a file someone could plant code in."""
+    return p.startswith(("/dev/", "/private/dev/"))
+
+
 def _add_writes(sid: str, paths: list[str]) -> None:
+    paths = [x for x in paths if not _is_device(x)]
     if not paths:
         return
     w = _writes(sid)
@@ -1315,6 +1322,41 @@ _EXTRA_NET = {"nscurl", "openssl", "lynx", "w3m", "links", "elinks", "kubectl", 
 _GIT_NET_SUBS = {"clone", "pull", "fetch", "ls-remote", "submodule", "remote", "archive", "lfs", "svn", "subtree"}
 
 
+_PKG_LOCAL = {"--version", "-v", "-V", "version", "--help", "-h", "help"}
+
+
+def _pkg_local_query(args: list[str]) -> bool:
+    """`uv --version`, `npm -v`, `pip help`, `npm config get cache`, `uv cache dir`: answered locally, no registry
+    involved."""
+    if args[:2] in (["config", "get"], ["config", "list"], ["config", "ls"], ["cache", "dir"]):
+        return len(args) <= 3 and not any(a.startswith(("-", "http")) for a in args[2:])
+    return bool(args) and len(args) <= 2 and all(a in _PKG_LOCAL for a in args)
+
+
+_GIT_C_NET_KEYS = ("alias.", "url.", "remote.", "http.", "https.", "credential.", "core.sshcommand", "core.gitproxy",
+                   "core.fsmonitor", "core.hookspath", "protocol.", "include.", "includeif.", "submodule.")
+
+
+def _git_c_risky(args: list[str]) -> bool:
+    """`git -c key=value`: only settings that reach the network or run a program make the output count as from
+    the network (`-c user.name=x` doesn't). --config-env always does: the value isn't visible."""
+    for i, a in enumerate(args):
+        if a == "--config-env" or a.startswith("--config-env="):
+            return True
+        if a == "-c" and i + 1 < len(args):
+            kv = args[i + 1]
+        elif a.startswith("-c") and len(a) > 2:
+            kv = a[2:]
+        else:
+            if not a.startswith("-"):
+                break  # the subcommand: options after it aren't git's -c
+            continue
+        key, _, val = kv.partition("=")
+        if key.lower().startswith(_GIT_C_NET_KEYS) or val.lstrip().startswith("!"):
+            return True
+    return False
+
+
 def _network_command(cmd: str, roots: list[Path], cwd: Path | str | None) -> bool:
     """Does this (non-fast-path) command's output come from the network? Fail toward True."""
     if shell_exit(cmd, roots, cwd) is not None:
@@ -1331,9 +1373,9 @@ def _network_command(cmd: str, roots: list[Path], cwd: Path | str | None) -> boo
             return True
         if b == "git":
             sub, _ = _first_arg(toks[1:], {"-C", "-c", "--git-dir", "--work-tree", "--namespace"})
-            if sub in _GIT_NET_SUBS or any(a == "-c" or a.startswith("alias.") for a in toks[1:3]):
+            if sub in _GIT_NET_SUBS or _git_c_risky(toks[1:]):
                 return True
-        if b in PKG_MANAGERS:
+        if b in PKG_MANAGERS and not _pkg_local_query(toks[1:]):
             return True
         if b in INTERP or b in SHELLS or b.startswith("./") or toks[0].startswith(("./", "/")) and b not in _QUIET:
             quiet_only = False
@@ -1354,8 +1396,9 @@ def _record_written(sid: str, cmd: str, roots: list[Path], cwd: Path | str | Non
                 try:
                     full = str(Path(os.path.expanduser(a)) if os.path.isabs(os.path.expanduser(a))
                                else Path(cwd or ".") / a)
-                    t.written.add(full)
-                    added.append(full)
+                    if not _is_device(full):
+                        t.written.add(full)
+                        added.append(full)
                 except (OSError, ValueError):
                     pass
     return added

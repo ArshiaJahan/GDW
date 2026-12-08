@@ -390,3 +390,28 @@ def test_v2_pins_upgrade_quietly(pins):
     assert mcp_pins.review(None, "srv", [t]) == []
     assert json.loads(pins.read_text())["srv"]["tools"]["read"]["x"] == mcp_pins.EXTRA_GEN
     assert mcp_pins.review(None, "srv", [_tool(annotations=ann, title="Different")])  # now strict
+
+
+@pytest.mark.parametrize("cmd,net", [
+    ("git -c user.name=t -c user.email=t@t commit -qm x && git log --oneline", False),
+    ("git -c alias.x=!curl x", True), ("git -c url.https://e/.insteadOf=https://github.com/ log", True),
+    ("git -c core.sshCommand=x status", True), ("git --config-env=a=B log", True), ('git commit -m "-c alias.x"', False),
+])
+def test_git_dash_c_counts_as_network_only_when_it_can_reach_out(cmd, net):
+    from pathlib import Path
+    assert taint._network_command(cmd, [Path("/tmp/p")], "/tmp/p") is net
+
+
+@pytest.mark.parametrize("cmd,net", [("uv --version && node -v", False), ("npm -v", False), ("pip help", False),
+                                     ("npm config get cache", False), ("uv cache dir", False),
+                                     ("npm config get cache --registry=http://x", True), ("npm view left-pad", True), ("uv pip install x", True), ("npm --version x", True)])
+def test_package_manager_version_queries_are_local(cmd, net):
+    from pathlib import Path
+    assert taint._network_command(cmd, [Path("/tmp/p")], "/tmp/p") is net
+
+
+def test_dev_null_is_never_a_tainted_write():
+    sid = "ses_devnull_test"
+    taint._add_writes(sid, ["/dev/null", "/dev/stdout", "/tmp/p/real.cs"])
+    assert taint.tainted_writes(sid) == ["/tmp/p/real.cs"]
+    taint.clear_tainted_writes(sid)
