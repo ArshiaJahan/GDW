@@ -114,15 +114,17 @@ fn spawn_backend(app: &AppHandle, port: u16, token: &str) -> std::io::Result<Chi
     let logs = logs_dir();
     fs::create_dir_all(&logs)?;
     let log = fs::OpenOptions::new().create(true).append(true).open(logs.join("backend-stdout.log"))?;
-    // The token goes in the environment, not the arguments: any user can read a process's
-    // arguments with `ps`, only its owner can read its environment. The backend drops it from
-    // its own environment once read, so its children don't inherit it.
+    // The token goes over the backend's stdin, never in its arguments or environment: any
+    // process of the same user (agents in the sandbox included) can read another process's
+    // arguments and startup environment with sysctl(KERN_PROCARGS2), even after the backend
+    // drops the variable. A pipe leaves nothing behind (red team round 3, finding 8).
     let args = [
         "--port".to_string(),
         port.to_string(),
         "--no-browser".to_string(),
         "--parent-pid".to_string(),
         std::process::id().to_string(),
+        "--token-stdin".to_string(),
     ];
     // Development (`cargo tauri dev`): run the backend from the repo with uv.
     let mut cmd = if let Ok(repo) = std::env::var("GDW_DEV_BACKEND") {
@@ -140,8 +142,8 @@ fn spawn_backend(app: &AppHandle, port: u16, token: &str) -> std::io::Result<Chi
         c.args(&args);
         c
     };
-    cmd.env("GDW_TOKEN", token);
-    cmd.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+    cmd.env_remove("GDW_TOKEN");
+    cmd.stdin(Stdio::piped()).stdout(log.try_clone()?).stderr(log);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -153,7 +155,16 @@ fn spawn_backend(app: &AppHandle, port: u16, token: &str) -> std::io::Result<Chi
         // No console window for the backend; its own process group, ended as a tree on quit.
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
-    cmd.spawn()
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // One line, then close: the backend reads it at startup and gets EOF after.
+        let sent = stdin.write_all(token.as_bytes()).and_then(|_| stdin.write_all(b"\n"));
+        if let Err(e) = sent {
+            let _ = child.kill();
+            return Err(e);
+        }
+    }
+    Ok(child)
 }
 
 #[cfg(windows)]

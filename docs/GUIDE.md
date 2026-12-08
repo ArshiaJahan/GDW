@@ -1332,7 +1332,9 @@ proxy below.
   trash can't make GDW (which runs outside the sandbox) move a file from somewhere else. A deleted file that has
   other hard links is copied into the trash, so it can't be changed afterwards through those links. Each file's hash
   is recorded, and a restore refuses an item whose files changed since.
-- **Local network, with `network_proxy`:** agents may connect directly only to the proxy and GDW's own port.
+- **Local network, with `network_proxy`:** agents may connect directly only to the proxy and GDW's tool server.
+  That server has its own port, which answers nothing but Claude Code's `gdw` tools and needs each session's own
+  token. GDW's API port (approvals, settings) can't be reached from the sandbox.
   Every other local port goes through the proxy and asks like an outside host, or add it to
   `[sandbox] local_ports` (for example a dev server your agent tests against). Unix sockets work only inside the
   project, the session's own temp folder and tool folders. Your ssh and gpg agents, other daemons and other apps'
@@ -2364,8 +2366,9 @@ parameters). They also cover:
 | Running backend's port/token (owner-only, removed on quit) | `~/Library/Application Support/GameDevWorkstation/runtime.json` |
 
 The data and log folders are owner-only (0700) and the database, config, `runtime.json` and logs
-0600; the backend sets this at startup. The app passes the backend its token in the environment
-(`GDW_TOKEN`), not on the command line.
+0600; the backend sets this at startup. The app passes the backend its token as one line on its stdin,
+not on the command line or in the environment: any program you run can read another program's command line and
+starting environment, so neither is a place for a secret. Agents in the sandbox can't read `runtime.json`.
 
 ## Notes and differences from the original spec
 

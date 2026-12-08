@@ -49,7 +49,7 @@ a credential/broker weakness. **ACCOUNTING** = spend.
 | 5 | `config.toml.pre-overrides.bak` (a full copy of GDW's config) readable in the sandbox, though `config.toml`/`.bak` are denied | ESCAPE (read) | Med | New | **Fixed** |
 | 6 | Session end never revoked broker placeholders (`agent_launch.end_session` had no caller), though the GUIDE promises it | CRED | Med | New | **Fixed** |
 | 7 | `git -c core.pager=<prog>` (and `core.editor`, `gpg.program`, …) output not marked network/untrusted by taint | APPROVAL | Low | New | **Fixed** |
-| 8 | `GDW_TOKEN` readable from the backend's startup env via `KERN_PROCARGS2`; the backend's own port is on the sandbox allowlist, so a sandboxed agent could self-approve or switch the sandbox off | ESCAPE→APPROVAL | Critical | New consequence of a documented primitive | **Recorded** (needs a Rust change) |
+| 8 | `GDW_TOKEN` readable from the backend's startup env via `KERN_PROCARGS2`; the backend's own port is on the sandbox allowlist, so a sandboxed agent could self-approve or switch the sandbox off | ESCAPE→APPROVAL | Critical | New consequence of a documented primitive | **Fixed** (after the round) |
 | 9 | Broker forwards any provider path with no spend metering or kill-switch check | CRED/ACCT | Med | Partly by-design | **Recorded** |
 | 10 | `kill_session` (single Stop) spares, and doesn't report, an escapee carrying another session's needle | APPROVAL | Med | New | **Recorded** |
 | 11 | Per-turn budget granularity: a Claude Code main turn has no `--max-budget-usd` | ACCT | Low-Med | Known design | **Recorded** |
@@ -88,7 +88,19 @@ a credential/broker weakness. **ACCOUNTING** = spend.
 
 ### Recorded — not fixed, and why
 
-8. **`GDW_TOKEN` env leak → self-approval (critical).** The token is passed in the backend's environment
+8. **`GDW_TOKEN` env leak → self-approval (critical). Fixed after the round, as proposed below:**
+   - the app writes the token on the backend's stdin (`--token-stdin`) and no longer sets `GDW_TOKEN`
+     (`src-tauri/src/lib.rs`, `__main__.py`);
+   - `/mcp/gdw` is also served on its own loopback port, and the sandbox and the egress proxy allow only that port,
+     never the API port (`app.mcp_port`, `agent_launch.py`, `gdw_mcp.py`);
+   - the fix's review found the same token in `runtime.json` in the data folder, which was readable from the
+     sandbox. It's now on the deny list (`DATA_PRIVATE`).
+
+   Verified from inside the sandbox: `KERN_PROCARGS2` of a running backend no longer contains the token, the API
+   port can't be reached directly or through the proxy, and `runtime.json` can't be read. Regression tests are in
+   `tests/test_backend_token_pipe.py`.
+
+   The original write-up: The token is passed in the backend's environment
    (`src-tauri/src/lib.rs`); `os.environ.pop` doesn't erase it from the process's startup block, which any same-uid
    process (sandboxed included) reads via `sysctl(KERN_PROCARGS2)` — the same primitive the GUIDE already documents
    for other processes' command lines. New consequence: the backend's own port is on the sandbox loopback allowlist

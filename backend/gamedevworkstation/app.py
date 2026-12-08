@@ -59,6 +59,13 @@ class AppState:
         # The port this backend listens on (set by __main__), for local callbacks such as the MCP
         # server Claude Code sessions reach GameDevWorkstation's tools through (features/gdw_mcp.py).
         self.listen_port: int | None = None
+        # The separate loopback port that serves only /mcp/gdw (set by __main__). Agents in the sandbox may connect
+        # to this one, never to the API port above (red team round 3, finding 8).
+        self.mcp_port: int | None = None
+
+    def callback_port(self) -> int | None:
+        """The port agents call GameDevWorkstation back on: the MCP-only port when there is one."""
+        return self.mcp_port or self.listen_port
 
     def current_tool_policy(self) -> ToolPolicy:
         """The tool policy now in force (reloaded when the user file changes). `self.policy` is the

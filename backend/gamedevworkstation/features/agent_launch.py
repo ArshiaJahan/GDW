@@ -31,7 +31,8 @@ DATA_PRIVATE = ("config.toml", "config.toml.bak", "gamedevworkstation.db", "game
                 "config.toml.pre-overrides.bak",  # a full copy of config.toml, kept once; must be as private as config.toml
                 "migration.json", "mcp_pins.json", "mcp_pins.json.bak", "approval_decisions.jsonl",
                 "egress-log.jsonl", "sessions", "jobs", "subagents", "assistant", "repo_trust.json", "honeytokens",
-                "journal", "dev-keys.json", "kill_switch.json", "tool_policy.toml", "sandbox", "keys.json")
+                "journal", "dev-keys.json", "kill_switch.json", "tool_policy.toml", "sandbox", "keys.json",
+                "runtime.json")  # the running backend's port and API token, written by the app
 
 KEY_VARS = {"anthropic": ("ANTHROPIC_API_KEY",), "openai": ("CODEX_API_KEY", "OPENAI_API_KEY")}
 
@@ -153,8 +154,9 @@ def prepare(app: Any, sid: str | None, cwd: Path | str, *, providers: tuple[str,
 
     # egress proxy + key broker (off by default)
     proxy = getattr(app, "egress_proxy", None)
-    if proxy is not None and getattr(app, "listen_port", None):
-        proxy.local_allow_ports.add(int(app.listen_port))
+    cb_port = getattr(app, "mcp_port", None) or getattr(app, "listen_port", None)
+    if proxy is not None and cb_port:
+        proxy.local_allow_ports.add(int(cb_port))  # the MCP-only port, not the API's (when there is one)
     if proxy is not None and sid:
         lc.env_add.update(proxy.env_for(sid))
         if _section(app, "egress_proxy").get("broker", True):
@@ -234,8 +236,8 @@ def prepare(app: Any, sid: str | None, cwd: Path | str, *, providers: tuple[str,
             deny_wl = [g / n for g in git_dirs for n in ("config", "config.worktree")]
             # (submodules and worktrees: git_roots below matches them by pattern)
             local_ports = [int(x) for x in scfg.get("local_ports") or [] if str(x).isdigit()]
-            if getattr(app, "listen_port", None):
-                local_ports.append(int(app.listen_port))  # GDW's own MCP server (Claude Code's gdw tools)
+            if cb_port:
+                local_ports.append(int(cb_port))  # GDW's own MCP server (Claude Code's gdw tools), not the API
             text = sandbox.build_profile(cwd, writable=writable, deny_read=[*deny, *deny_data], proxy_port=port,
                                          deny_read_except=hide, project_writable=not read_only,
                                          deny_write=deny_w, deny_write_literal=deny_wl, trash_root=dd / "trash",

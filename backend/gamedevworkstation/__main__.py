@@ -2,10 +2,11 @@
 
 Development:  `uv run gamedevworkstation`  → starts on 127.0.0.1 and opens the UI in a browser.
 Desktop app:  the Tauri shell runs the bundled backend with
-              --port <n> --no-browser --parent-pid <pid> and the session token in the
-              GDW_TOKEN env var (not on the command line, where `ps` shows it to every
-              user), and waits for the "GDW_READY port=<n>" line and /health.
-              --token still works for development.
+              --port <n> --no-browser --parent-pid <pid> --token-stdin and writes the
+              session token as one line on stdin. Not the command line or the environment:
+              any same-user process can read both (sysctl KERN_PROCARGS2), sandboxed agents
+              included. It waits for the "GDW_READY port=<n>" line and /health.
+              --token and $GDW_TOKEN still work for development.
 """
 from __future__ import annotations
 
@@ -82,6 +83,56 @@ def _setup_logging() -> None:
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
+def _quiet_server_cls():
+    import contextlib
+
+    import uvicorn
+
+    class QuietServer(uvicorn.Server):
+        """Leaves signal handling to the main server, which stops this one when it stops."""
+
+        @contextlib.contextmanager
+        def capture_signals(self):
+            yield
+
+    return QuietServer
+
+
+def _mcp_only_app(main_app):
+    """A second ASGI app with nothing but GDW's MCP endpoint, for its own port. Sandboxed agents may reach this
+    port; the API (approvals, settings) stays on a port they can't connect to."""
+    from starlette.applications import Starlette
+    from starlette.responses import Response
+    from starlette.routing import Route
+
+    from .features.gdw_mcp import PATH
+
+    async def handle(request):
+        ws = getattr(main_app.state, "ws", None)
+        cc = (getattr(ws, "extensions", None) or {}).get("claude_code") if ws is not None else None
+        if cc is None:
+            return Response(status_code=503)
+        return await cc.mcp.handle(request)
+
+    return Starlette(routes=[Route(PATH, handle, methods=["GET", "POST", "DELETE"])])
+
+
+def _read_stdin_token() -> str | None:
+    """The token the app writes on stdin (one line). Then stdin becomes /dev/null, so nothing started later
+    can read from the pipe or block on it."""
+    try:
+        line = sys.stdin.readline().strip()
+    except (OSError, ValueError):
+        line = ""
+    try:
+        fd = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(fd, 0)
+        os.close(fd)
+    except OSError:
+        pass
+    return line or None
+
+
 def main() -> None:
     if len(sys.argv) > 2 and sys.argv[1] == "--trash-shim":  # the agents' rm/unlink/rmdir shim (frozen app)
         from .features import trash
@@ -109,7 +160,9 @@ def main() -> None:
     ap.add_argument("--token", help="session token (default: $GDW_TOKEN, else random)")
     ap.add_argument("--no-browser", action="store_true")
     ap.add_argument("--parent-pid", type=int)
+    ap.add_argument("--token-stdin", action="store_true", help="read the session token as one line from stdin")
     args = ap.parse_args()
+    stdin_token = _read_stdin_token() if args.token_stdin else None
     # Read once and drop it, so commands, terminals and MCP servers started later don't inherit it.
     env_token = os.environ.pop("GDW_TOKEN", None)
 
@@ -122,7 +175,7 @@ def main() -> None:
     run_startup_migrations()  # first start after the rename: copy the old app's data (legacy.py)
 
     port = args.port or _free_port()
-    token = args.token or env_token or secrets.token_urlsafe(24)
+    token = stdin_token or args.token or env_token or secrets.token_urlsafe(24)
     if args.parent_pid:
         os.environ["GDW_PARENT_PID"] = str(args.parent_pid)  # the app to quit when installing an update
         _watch_parent(args.parent_pid)
@@ -132,14 +185,20 @@ def main() -> None:
     from .server import create_app
 
     app = create_app(token)
+    mcp_sock = socket.socket()
+    mcp_sock.bind(("127.0.0.1", 0))  # bound now, so no other program can take the port meanwhile
+    mcp_port = mcp_sock.getsockname()[1]
     if (st := getattr(getattr(app, "state", None), "ws", None)) is not None:
-        st.listen_port = port  # Claude Code sessions call back to /mcp/gdw on this port
+        st.listen_port = port
+        st.mcp_port = mcp_port  # Claude Code sessions call back to /mcp/gdw here, never on the API port
     from .perms import harden_app_dirs
 
     harden_app_dirs()  # after create_app: the database and config exist by now
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", ws_ping_interval=20,
                             timeout_graceful_shutdown=2)
     server = uvicorn.Server(config)
+    mcp_server = _quiet_server_cls()(uvicorn.Config(_mcp_only_app(app), log_level="warning", timeout_graceful_shutdown=2,
+                                             lifespan="off"))
 
     url = f"http://127.0.0.1:{port}/?token={token}"
     print(f"GDW_READY port={port}", flush=True)
@@ -152,7 +211,15 @@ def main() -> None:
 
         threading.Thread(target=_open, daemon=True).start()
     try:
-        asyncio.run(server.serve())
+        async def _serve() -> None:
+            mcp_task = asyncio.ensure_future(mcp_server.serve(sockets=[mcp_sock]))
+            try:
+                await server.serve()
+            finally:
+                mcp_server.should_exit = True
+                await asyncio.gather(mcp_task, return_exceptions=True)
+
+        asyncio.run(_serve())
     finally:
         # A second Ctrl-C / SIGTERM makes uvicorn skip the lifespan shutdown; children must still go.
         from .children import CHILDREN

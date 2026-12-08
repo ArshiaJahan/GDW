@@ -121,7 +121,7 @@ class GdwMcp:
         return found
 
     def url(self) -> str:
-        port = getattr(self.app, "listen_port", None)
+        port = getattr(self.app, "mcp_port", None) or getattr(self.app, "listen_port", None)
         if not port:
             raise RuntimeError("GameDevWorkstation's own port isn't known, so Claude Code can't reach its tools.")
         return f"http://127.0.0.1:{int(port)}{PATH}"
